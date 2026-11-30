@@ -1,26 +1,112 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-sans);
+  --font-heading: var(--font-heading);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+:root {
+  color-scheme: dark;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: #09090b;
+  color: #f4f4f5;
+  font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+}
+
+h1,
+h2,
+h3,
+.font-heading {
+  font-family: var(--font-heading), var(--font-sans), system-ui, sans-serif;
+}
+
+/* LiveKit Obsidian & Marquee Amber theme overrides */
+[data-lk-theme="default"] {
+  --lk-bg: #09090b;
+  --lk-bg2: #121317;
+  --lk-bg3: #1a1b21;
+  --lk-bg4: #27272a;
+  --lk-border-color: rgba(255, 255, 255, 0.08);
+  --lk-control-bg: #121317;
+  --lk-control-hover-bg: #1a1b21;
+  --lk-control-active-bg: #27272a;
+  --lk-accent-bg: #f59e0b;
+  --lk-accent-fg: #09090b;
+  --lk-danger-bg: #ef4444;
+  --lk-fg: #f4f4f5;
+  --lk-fg2: #a1a1aa;
+}
+
+/* Subtle custom scrollbar for chat and sidebar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.55);
+}
+
+/* Sleek 10px Marquee Amber seekbar thumb for cinema playback scrubber */
+.huss-seekbar {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 3px;
+  border-radius: 9999px;
+  cursor: pointer;
+  outline: none;
+}
+
+.huss-seekbar::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+.huss-seekbar::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  border: none;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+  transition: transform 0.15s ease;
+}
+
+.huss-seekbar:hover::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+.huss-seekbar::-moz-range-track {
+  height: 3px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+.huss-seekbar::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  border: none;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+  transition: transform 0.15s ease;
+}
+
+.huss-seekbar:hover::-moz-range-thumb {
+  transform: scale(1.2);
 }

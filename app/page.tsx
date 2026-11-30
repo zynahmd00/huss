@@ -1,69 +1,265 @@
-import Image from "next/image";
+"use client";
 
-export default function Home() {
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  ArrowRight,
+  FileVideo,
+  Film,
+  MonitorPlay,
+  Pencil,
+  Plus,
+  Users,
+} from "lucide-react";
+import ProfileModal from "@/components/ProfileModal";
+import {
+  UserAvatar,
+  loadStoredProfile,
+  saveStoredProfile,
+  type UserProfile,
+} from "@/lib/avatars";
+
+const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function generateRoomId(length = 6): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => ROOM_ALPHABET[b % ROOM_ALPHABET.length]).join(
+    ""
+  );
+}
+
+function extractRoomCode(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/\/room\/([A-Za-z0-9_-]+)/);
+  if (match?.[1]) {
+    return match[1].toUpperCase();
+  }
+  return trimmed.toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+}
+
+export default function LobbyPage() {
+  const router = useRouter();
+  const [profile, setProfile] = useState<UserProfile>({
+    displayName: "",
+    avatar: "preset:cinema-cat",
+  });
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [roomCode, setRoomCode] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [isNavigating, setIsNavigating] = useState(false);
+
+  // Load saved profile after mount to avoid SSR hydration mismatches
+  useEffect(() => {
+    queueMicrotask(() => {
+      const stored = loadStoredProfile();
+      setProfile(stored);
+    });
+  }, []);
+
+  const handleCreateRoom = () => {
+    const trimmedName = profile.displayName.trim();
+    if (!trimmedName) {
+      setError("Enter a display name before creating a room.");
+      return;
+    }
+
+    setError(null);
+    setIsNavigating(true);
+    saveStoredProfile({ ...profile, displayName: trimmedName });
+
+    const newRoomId = generateRoomId(6);
+    router.push(`/room/${newRoomId}?host=1`);
+  };
+
+  const handleJoinRoom = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = profile.displayName.trim();
+    const code = extractRoomCode(roomCode);
+
+    if (!trimmedName) {
+      setError("Enter a display name before joining a room.");
+      return;
+    }
+    if (!code) {
+      setError("Enter a valid room code or invite link.");
+      return;
+    }
+
+    setError(null);
+    setIsNavigating(true);
+    saveStoredProfile({ ...profile, displayName: trimmedName });
+    router.push(`/room/${code}`);
+  };
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
+    <main className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[#09090B] px-4 py-12 text-zinc-100">
+      {/* Warm Marquee Amber radial spotlight glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 overflow-hidden"
+      >
+        <div className="absolute left-1/2 top-[8%] h-[460px] w-[720px] -translate-x-1/2 rounded-full bg-[radial-gradient(ellipse_at_center,rgba(245,158,11,0.14)_0%,rgba(9,9,11,0)_70%)] blur-2xl" />
+      </div>
+
+      <div className="relative z-10 w-full max-w-md">
+        {/* Brand Header */}
+        <div className="mb-8 text-center">
+          <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#121317] px-3 py-1 text-xs font-medium text-zinc-400">
+            <span className="h-2 w-2 rounded-full bg-amber-500 shadow-[0_0_8px_#f59e0b]" />
+            Private Cinema &amp; Hangout
+          </div>
+          <div className="flex items-center justify-center gap-2.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-amber-500 shadow-[0_0_12px_#f59e0b]" />
+            <h1 className="font-heading text-5xl font-extrabold tracking-tight text-white">
+              huss<span className="text-amber-500">.</span>
+            </h1>
+          </div>
+          <p className="mt-2.5 text-sm text-zinc-400">
+            Watch movies in sync, stream your screen in 1080p, and hang out
+            with crystal-clear voice &amp; chat.
           </p>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
+
+        {/* Main Obsidian Lobby Card */}
+        <div className="rounded-3xl border border-white/[0.08] bg-[#121317] p-6 shadow-[0_0_80px_-25px_rgba(245,158,11,0.22)]">
+          {/* Interactive Profile Chip */}
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#1A1B21]/80 px-3.5 py-2.5">
+            <div className="flex min-w-0 items-center gap-3">
+              <UserAvatar
+                name={profile.displayName || "Guest"}
+                avatar={profile.avatar}
+                size="md"
+                className="ring-2 ring-amber-500/70"
+              />
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-white">
+                  {profile.displayName.trim() || "Guest"}
+                </p>
+                <p className="text-[11px] text-zinc-400">Your room avatar</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowProfileModal(true)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-[#121317] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-amber-500/40 hover:bg-zinc-800"
+            >
+              <Pencil className="h-3 w-3 text-amber-400" />
+              Edit
+            </button>
+          </div>
+
+          {/* Display Name */}
+          <div className="space-y-2">
+            <label
+              htmlFor="display-name"
+              className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400"
+            >
+              Display Name
+            </label>
+            <input
+              id="display-name"
+              type="text"
+              maxLength={20}
+              value={profile.displayName}
+              onChange={(e) => {
+                setProfile((prev) => ({
+                  ...prev,
+                  displayName: e.target.value,
+                }));
+                if (error) setError(null);
+              }}
+              placeholder="e.g. Zayan"
+              className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+          </div>
+
+          {error && (
+            <div className="mt-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+              {error}
+            </div>
+          )}
+
+          {/* Create Watch Room (Marquee Amber CTA) */}
+          <button
+            type="button"
+            onClick={handleCreateRoom}
+            disabled={isNavigating}
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] shadow-[0_0_24px_-4px_rgba(245,158,11,0.45)] transition hover:bg-amber-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
           >
-            Documentation
-          </a>
+            <Plus className="h-4 w-4 stroke-[2.5]" />
+            Create Watch Room
+          </button>
+
+          {/* Divider */}
+          <div className="my-6 flex items-center gap-3">
+            <div className="h-px flex-1 bg-white/[0.08]" />
+            <span className="text-[11px] font-medium uppercase tracking-widest text-zinc-500">
+              or join existing
+            </span>
+            <div className="h-px flex-1 bg-white/[0.08]" />
+          </div>
+
+          {/* Join Existing Room */}
+          <form onSubmit={handleJoinRoom} className="flex gap-2">
+            <input
+              type="text"
+              value={roomCode}
+              onChange={(e) => {
+                setRoomCode(e.target.value);
+                if (error) setError(null);
+              }}
+              placeholder="Room code (e.g. 77UHCM)"
+              className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 font-mono text-sm uppercase tracking-wider text-white placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-white/25 focus:ring-2 focus:ring-white/10"
+            />
+            <button
+              type="submit"
+              disabled={isNavigating}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-white px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-zinc-200 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Join
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </form>
         </div>
-      </main>
-    </div>
+
+        {/* Subtle Dark Glass Feature Pills */}
+        <div className="mt-6 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="flex flex-col items-center rounded-2xl border border-white/[0.08] bg-[#121317]/80 px-2.5 py-3 text-center">
+            <Film className="mb-1.5 h-4 w-4 text-amber-500" />
+            <p className="text-[11px] font-medium text-zinc-200">Link Sync</p>
+          </div>
+          <div className="flex flex-col items-center rounded-2xl border border-white/[0.08] bg-[#121317]/80 px-2.5 py-3 text-center">
+            <MonitorPlay className="mb-1.5 h-4 w-4 text-amber-500" />
+            <p className="text-[11px] font-medium text-zinc-200">
+              Screen Share
+            </p>
+          </div>
+          <div className="flex flex-col items-center rounded-2xl border border-white/[0.08] bg-[#121317]/80 px-2.5 py-3 text-center">
+            <FileVideo className="mb-1.5 h-4 w-4 text-amber-500" />
+            <p className="text-[11px] font-medium text-zinc-200">
+              Any Local Video
+            </p>
+          </div>
+          <div className="flex flex-col items-center rounded-2xl border border-white/[0.08] bg-[#121317]/80 px-2.5 py-3 text-center">
+            <Users className="mb-1.5 h-4 w-4 text-amber-500" />
+            <p className="text-[11px] font-medium text-zinc-200">
+              Live Voice &amp; Chat
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {showProfileModal && (
+        <ProfileModal
+          initialProfile={profile}
+          onClose={() => setShowProfileModal(false)}
+          onSave={(next) => {
+            setProfile(next);
+            setShowProfileModal(false);
+          }}
+        />
+      )}
+    </main>
   );
 }

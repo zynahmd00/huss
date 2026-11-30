@@ -1,0 +1,733 @@
+"use client";
+
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
+import type { RealtimeChannel } from "@supabase/supabase-js";
+import {
+  getSupabaseClient,
+  isPublishableKey,
+  isSupabaseConfigured,
+} from "@/lib/supabase";
+import { safePlay } from "@/lib/media";
+import type { CinemaPlayerHandle } from "@/components/SyncedPlayer";
+import {
+  AlertCircle,
+  FileVideo,
+  Info,
+  Loader2,
+  RefreshCw,
+  Trash2,
+  Upload,
+  Volume2,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
+
+type FileSyncAction = "play" | "pause" | "seek" | "sync_state";
+
+interface FileSyncPayload {
+  action: FileSyncAction;
+  playing: boolean;
+  currentTime: number;
+  sentAt: number;
+  senderId: string;
+}
+
+interface LocalFilePlayerProps {
+  roomId: string;
+  username: string;
+  isFullscreen?: boolean;
+  onPlayingChange?: (playing: boolean) => void;
+  onTimeUpdate?: (currentTime: number, duration: number) => void;
+}
+
+interface WebKitVideoElement extends HTMLVideoElement {
+  webkitAudioDecodedByteCount?: number;
+}
+
+interface FFmpegInstance {
+  on: (
+    event: "progress",
+    cb: (data: { progress: number; time: number }) => void
+  ) => void;
+  load: (config: { coreURL: string; wasmURL: string }) => Promise<void>;
+  writeFile: (path: string, data: Uint8Array) => Promise<void>;
+  exec: (args: string[]) => Promise<number>;
+  readFile: (path: string) => Promise<Uint8Array | string>;
+  deleteFile: (path: string) => Promise<void>;
+  terminate: () => void;
+}
+
+interface FFmpegWASMGlobal {
+  FFmpeg: new () => FFmpegInstance;
+}
+
+declare global {
+  interface Window {
+    FFmpegWASM?: FFmpegWASMGlobal;
+  }
+}
+
+let ffmpegScriptPromise: Promise<FFmpegWASMGlobal> | null = null;
+
+function loadFFmpegRuntime(): Promise<FFmpegWASMGlobal> {
+  if (typeof window === "undefined") {
+    return Promise.reject(new Error("Window unavailable"));
+  }
+  if (window.FFmpegWASM?.FFmpeg) {
+    return Promise.resolve(window.FFmpegWASM);
+  }
+  if (ffmpegScriptPromise) {
+    return ffmpegScriptPromise;
+  }
+
+  ffmpegScriptPromise = new Promise<FFmpegWASMGlobal>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "/ffmpeg/ffmpeg.js";
+    script.async = true;
+    script.onload = () => {
+      if (window.FFmpegWASM?.FFmpeg) {
+        resolve(window.FFmpegWASM);
+      } else {
+        ffmpegScriptPromise = null;
+        reject(new Error("FFmpegWASM failed to initialize"));
+      }
+    };
+    script.onerror = () => {
+      ffmpegScriptPromise = null;
+      reject(new Error("Failed to load /ffmpeg/ffmpeg.js"));
+    };
+    document.head.appendChild(script);
+  });
+
+  return ffmpegScriptPromise;
+}
+
+const DRIFT_THRESHOLD_SECONDS = 1.5;
+const TWO_GB_BYTES = 2 * 1024 * 1024 * 1024;
+
+const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
+  function LocalFilePlayer(
+    { roomId, username, isFullscreen = false, onPlayingChange, onTimeUpdate },
+    ref
+  ) {
+    const videoRef = useRef<HTMLVideoElement | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const channelRef = useRef<RealtimeChannel | null>(null);
+    const isRemoteRef = useRef(false);
+
+    const [clientId] = useState<string>(() =>
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${username}-${Date.now()}`
+    );
+
+    const [fileName, setFileName] = useState<string | null>(null);
+    const [objectUrl, setObjectUrl] = useState<string | null>(null);
+    const [isDragging, setIsDragging] = useState(false);
+    const [playing, setPlaying] = useState(false);
+    const [isTranscoding, setIsTranscoding] = useState(false);
+    const [audioFixProgress, setAudioFixProgress] = useState(0);
+    const [syncStatus, setSyncStatus] = useState<
+      "connected" | "connecting" | "error" | "unconfigured"
+    >(() => (isSupabaseConfigured() ? "connecting" : "unconfigured"));
+    const [syncError, setSyncError] = useState<string | null>(null);
+    const [codecError, setCodecError] = useState<string | null>(null);
+
+    const selectedFileRef = useRef<File | null>(null);
+    const isTranscodingRef = useRef(false);
+    const audioFixedRef = useRef(false);
+    const pendingRestoreRef = useRef<{ time: number; play: boolean } | null>(
+      null
+    );
+    const playingRef = useRef(playing);
+    const volumeRef = useRef(1);
+    const mutedRef = useRef(false);
+
+    useEffect(() => {
+      playingRef.current = playing;
+      onPlayingChange?.(playing);
+    }, [playing, onPlayingChange]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        togglePlay: () => {
+          const videoEl = videoRef.current;
+          if (!videoEl) return;
+          if (videoEl.paused) {
+            safePlay(videoEl);
+          } else {
+            videoEl.pause();
+          }
+        },
+        seekTo: (seconds: number) => {
+          const videoEl = videoRef.current;
+          if (!videoEl || !Number.isFinite(seconds)) return;
+          try {
+            videoEl.currentTime = seconds;
+          } catch {
+            // Ignore seek errors before metadata loads
+          }
+        },
+        setVolume: (vol: number) => {
+          const clamped = Math.max(0, Math.min(1, vol));
+          volumeRef.current = clamped;
+          if (videoRef.current) {
+            videoRef.current.volume = clamped;
+          }
+        },
+        setMuted: (muted: boolean) => {
+          mutedRef.current = muted;
+          if (videoRef.current) {
+            videoRef.current.muted = muted;
+          }
+        },
+      }),
+      []
+    );
+
+    // Revoke object URL on change or unmount
+    useEffect(() => {
+      return () => {
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+    }, [objectUrl]);
+
+    const releaseRemoteGuard = useCallback(() => {
+      setTimeout(() => {
+        isRemoteRef.current = false;
+      }, 450);
+    }, []);
+
+    const broadcastEvent = useCallback(
+      (action: FileSyncAction, overrides?: Partial<FileSyncPayload>) => {
+        if (isRemoteRef.current) return;
+        const channel = channelRef.current;
+        if (!channel) return;
+
+        const payload: FileSyncPayload = {
+          action,
+          playing: overrides?.playing ?? playingRef.current,
+          currentTime:
+            overrides?.currentTime ?? videoRef.current?.currentTime ?? 0,
+          sentAt: Date.now(),
+          senderId: clientId,
+        };
+
+        void channel.send({
+          type: "broadcast",
+          event: "file-sync",
+          payload,
+        });
+      },
+      [clientId]
+    );
+
+    // Subscribe to Supabase Broadcast on sync-${roomId} for local file playback sync
+    useEffect(() => {
+      const supabase = getSupabaseClient();
+      if (!supabase) return;
+
+      const channel = supabase.channel(`sync-${roomId}-file`, {
+        config: {
+          broadcast: { self: false },
+        },
+      });
+
+      channel
+        .on("broadcast", { event: "file-sync" }, ({ payload }) => {
+          const data = payload as FileSyncPayload;
+          if (!data || data.senderId === clientId) return;
+
+          const videoEl = videoRef.current;
+          if (!videoEl) return;
+
+          isRemoteRef.current = true;
+
+          const latencySeconds = Math.max(0, (Date.now() - data.sentAt) / 1000);
+          const targetTime =
+            data.currentTime + (data.playing ? latencySeconds : 0);
+
+          if (Number.isFinite(targetTime)) {
+            const localTime = videoEl.currentTime || 0;
+            const drift = Math.abs(localTime - targetTime);
+            if (data.action === "seek" || drift > DRIFT_THRESHOLD_SECONDS) {
+              try {
+                videoEl.currentTime = targetTime;
+              } catch {
+                // Ignore seek errors before metadata loads
+              }
+            }
+          }
+
+          if (data.playing) {
+            safePlay(videoEl);
+          } else {
+            videoEl.pause();
+          }
+
+          setPlaying(data.playing);
+          releaseRemoteGuard();
+        })
+        .on("broadcast", { event: "request-file-sync" }, ({ payload }) => {
+          const req = payload as { senderId?: string };
+          if (req?.senderId === clientId) return;
+          if (!videoRef.current) return;
+
+          void channel.send({
+            type: "broadcast",
+            event: "file-sync",
+            payload: {
+              action: "sync_state",
+              playing: !videoRef.current.paused,
+              currentTime: videoRef.current.currentTime || 0,
+              sentAt: Date.now(),
+              senderId: clientId,
+            } satisfies FileSyncPayload,
+          });
+        })
+        .subscribe((status, err) => {
+          if (status === "SUBSCRIBED") {
+            setSyncStatus("connected");
+            setSyncError(null);
+            void channel.send({
+              type: "broadcast",
+              event: "request-file-sync",
+              payload: { senderId: clientId },
+            });
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            setSyncStatus("error");
+            const hint = isPublishableKey()
+              ? "Realtime rejected sb_publishable_ key. Use the Legacy anon JWT key from Supabase Settings → API."
+              : err?.message || "Supabase Realtime sync connection failed.";
+            setSyncError(hint);
+          }
+        });
+
+      channelRef.current = channel;
+
+      return () => {
+        channelRef.current = null;
+        void supabase.removeChannel(channel);
+      };
+    }, [roomId, clientId, releaseRemoteGuard]);
+
+    const repairAudioWithFFmpeg = useCallback(async () => {
+      const file = selectedFileRef.current;
+      if (!file || isTranscodingRef.current) return;
+
+      if (file.size > TWO_GB_BYTES) {
+        setCodecError(
+          "This file is over 2 GB. In-browser audio repair may exceed browser memory — consider using Screen Share with VLC."
+        );
+        audioFixedRef.current = true;
+        return;
+      }
+
+      isTranscodingRef.current = true;
+      setIsTranscoding(true);
+      setAudioFixProgress(0);
+      setCodecError(null);
+
+      try {
+        const [{ FFmpeg }, { fetchFile, toBlobURL }] = await Promise.all([
+          loadFFmpegRuntime(),
+          import("@ffmpeg/util"),
+        ]);
+
+        const ffmpeg = new FFmpeg();
+        ffmpeg.on("progress", ({ progress }) => {
+          const pct = Math.min(99, Math.max(0, Math.round(progress * 100)));
+          setAudioFixProgress(pct);
+        });
+
+        const baseURL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
+        await ffmpeg.load({
+          coreURL: await toBlobURL(
+            `${baseURL}/ffmpeg-core.js`,
+            "text/javascript"
+          ),
+          wasmURL: await toBlobURL(
+            `${baseURL}/ffmpeg-core.wasm`,
+            "application/wasm"
+          ),
+        });
+
+        const extMatch = file.name.match(/\.([a-zA-Z0-9]+)$/);
+        const ext = extMatch?.[1]?.toLowerCase() || "mkv";
+        const inputName = `input.${ext}`;
+
+        await ffmpeg.writeFile(inputName, await fetchFile(file));
+        await ffmpeg.exec([
+          "-i",
+          inputName,
+          "-c:v",
+          "copy",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "output.mp4",
+        ]);
+
+        const outputData = await ffmpeg.readFile("output.mp4");
+        const bytes =
+          outputData instanceof Uint8Array
+            ? new Uint8Array(outputData)
+            : new TextEncoder().encode(String(outputData));
+
+        const repairedBlob = new Blob([bytes], { type: "video/mp4" });
+        const repairedUrl = URL.createObjectURL(repairedBlob);
+
+        try {
+          await ffmpeg.deleteFile(inputName);
+          await ffmpeg.deleteFile("output.mp4");
+          ffmpeg.terminate();
+        } catch {
+          // Ignore cleanup errors
+        }
+
+        const currentVideo = videoRef.current;
+        pendingRestoreRef.current = {
+          time: currentVideo?.currentTime ?? 0,
+          play: currentVideo ? !currentVideo.paused : false,
+        };
+
+        audioFixedRef.current = true;
+        setObjectUrl((prevUrl) => {
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          return repairedUrl;
+        });
+      } catch (err) {
+        console.warn("FFmpeg audio repair failed:", err);
+        audioFixedRef.current = true;
+        setCodecError(
+          "Could not repair audio in-browser (file may be too large or use an unsupported stream). Try Screen Share with VLC."
+        );
+      } finally {
+        isTranscodingRef.current = false;
+        setIsTranscoding(false);
+        setAudioFixProgress(0);
+      }
+    }, []);
+
+    const handleFile = (file: File) => {
+      setCodecError(null);
+      selectedFileRef.current = file;
+      audioFixedRef.current = false;
+      pendingRestoreRef.current = null;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+
+      const url = URL.createObjectURL(file);
+      setFileName(file.name);
+      setObjectUrl(url);
+    };
+
+    const handleDrop = (e: React.DragEvent) => {
+      e.preventDefault();
+      setIsDragging(false);
+      const file = e.dataTransfer.files?.[0];
+      if (file) {
+        handleFile(file);
+      }
+    };
+
+    const handleClearFile = () => {
+      selectedFileRef.current = null;
+      audioFixedRef.current = false;
+      pendingRestoreRef.current = null;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+      setObjectUrl(null);
+      setFileName(null);
+      setCodecError(null);
+      setPlaying(false);
+    };
+
+    const handlePlay = () => {
+      if (isRemoteRef.current) return;
+      setPlaying(true);
+      broadcastEvent("play", { playing: true });
+    };
+
+    const handlePause = () => {
+      if (isRemoteRef.current) return;
+      setPlaying(false);
+      broadcastEvent("pause", { playing: false });
+    };
+
+    const handleSeeked = () => {
+      if (isRemoteRef.current) return;
+      broadcastEvent("seek");
+    };
+
+    const handleManualResync = () => {
+      const channel = channelRef.current;
+      if (!channel) return;
+      void channel.send({
+        type: "broadcast",
+        event: "request-file-sync",
+        payload: { senderId: clientId },
+      });
+    };
+
+    return (
+      <div
+        className={`flex w-full flex-col bg-[#050507] ${
+          isFullscreen ? "h-full" : "lg:h-full"
+        }`}
+      >
+        {/* Top Toolbar (hidden in fullscreen) */}
+        {!isFullscreen && (
+          <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-2.5 py-1.5 lg:px-4 lg:py-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 lg:gap-2">
+            <FileVideo className="h-4 w-4 shrink-0 text-amber-500" />
+            <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
+              {fileName ?? "No local video selected"}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5 lg:gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="video/*,.mkv,.mp4,.webm,.mov,.avi"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleFile(file);
+                e.target.value = "";
+              }}
+              className="hidden"
+            />
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title={objectUrl ? "Change File" : "Pick Movie"}
+              aria-label={objectUrl ? "Change File" : "Pick Movie"}
+              className={`inline-flex items-center gap-1.5 rounded-xl p-1.5 text-xs transition lg:px-3 lg:py-1.5 ${
+                objectUrl
+                  ? "border border-white/10 bg-[#1A1B21] font-medium text-zinc-200 hover:bg-zinc-800"
+                  : "bg-amber-500 font-semibold text-[#09090B] hover:bg-amber-400"
+              }`}
+            >
+              <Upload
+                className={`h-3.5 w-3.5 ${
+                  objectUrl ? "text-zinc-400" : "text-[#09090B]"
+                }`}
+              />
+              <span className="hidden lg:inline">
+                {objectUrl ? "Change File" : "Pick Movie"}
+              </span>
+            </button>
+
+            {objectUrl && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void repairAudioWithFFmpeg()}
+                  disabled={isTranscoding}
+                  title="Fix silent/unsupported audio (AC-3 / E-AC-3 / DTS)"
+                  aria-label="Fix Audio"
+                  className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 lg:px-2.5 lg:py-1.5"
+                >
+                  <Volume2 className="h-3.5 w-3.5 text-amber-400 lg:h-3 lg:w-3" />
+                  <span className="hidden lg:inline">Fix Audio</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleManualResync}
+                  disabled={syncStatus !== "connected"}
+                  title="Re-sync local playback with room"
+                  aria-label="Re-sync local playback with room"
+                  className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 lg:px-2.5 lg:py-1.5"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+                  <span className="hidden lg:inline">Sync</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearFile}
+                  title="Remove file"
+                  aria-label="Remove file"
+                  className="rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+
+            <span
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium ${
+                syncStatus === "connected"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : syncStatus === "connecting"
+                  ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                  : syncStatus === "error"
+                  ? "border-red-500/30 bg-red-500/10 text-red-300"
+                  : "border-zinc-700 bg-zinc-800/80 text-zinc-400"
+              }`}
+            >
+              {syncStatus === "connected" ? (
+                <Wifi className="h-3 w-3" />
+              ) : (
+                <WifiOff className="h-3 w-3" />
+              )}
+              <span className="hidden lg:inline">
+                {syncStatus === "connected"
+                  ? "Synced"
+                  : syncStatus === "connecting"
+                  ? "Connecting"
+                  : syncStatus === "error"
+                  ? "Sync Error"
+                  : "Offline"}
+              </span>
+            </span>
+          </div>
+        </div>
+        )}
+
+        {/* Stage Area */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={handleDrop}
+          className={`relative flex w-full items-center justify-center overflow-hidden bg-black ${
+            isFullscreen ? "h-full flex-1" : "aspect-video lg:aspect-auto lg:flex-1"
+          }`}
+        >
+          {(codecError || syncError) && (
+            <div className="absolute left-4 right-4 top-4 z-20 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-zinc-950/90 px-3 py-2 text-xs text-amber-200 backdrop-blur">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <span>{codecError ?? syncError}</span>
+            </div>
+          )}
+
+          {isTranscoding && (
+            <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-500/35 bg-[#121317]/90 px-3.5 py-1.5 text-xs font-medium text-amber-200 shadow-xl backdrop-blur-md">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+              <span>Fixing audio compatibility... {audioFixProgress}%</span>
+            </div>
+          )}
+
+          {objectUrl ? (
+            <video
+              ref={videoRef}
+              src={objectUrl}
+              playsInline
+              onLoadedMetadata={() => {
+                const videoEl = videoRef.current;
+                if (videoEl) {
+                  videoEl.volume = volumeRef.current;
+                  videoEl.muted = mutedRef.current;
+                  if (pendingRestoreRef.current) {
+                    const { time, play } = pendingRestoreRef.current;
+                    pendingRestoreRef.current = null;
+                    if (Number.isFinite(time) && time > 0) {
+                      try {
+                        videoEl.currentTime = time;
+                      } catch {
+                        // Ignore seek errors
+                      }
+                    }
+                    if (play) {
+                      safePlay(videoEl);
+                    }
+                  }
+                  onTimeUpdate?.(
+                    videoEl.currentTime || 0,
+                    Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+                  );
+                }
+                if (channelRef.current && syncStatus === "connected") {
+                  void channelRef.current.send({
+                    type: "broadcast",
+                    event: "request-file-sync",
+                    payload: { senderId: clientId },
+                  });
+                }
+              }}
+              onTimeUpdate={() => {
+                const videoEl = videoRef.current as WebKitVideoElement | null;
+                if (!videoEl) return;
+                onTimeUpdate?.(
+                  videoEl.currentTime || 0,
+                  Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+                );
+
+                if (
+                  !videoEl.paused &&
+                  videoEl.currentTime > 1.5 &&
+                  !audioFixedRef.current &&
+                  !isTranscodingRef.current &&
+                  typeof videoEl.webkitAudioDecodedByteCount === "number" &&
+                  videoEl.webkitAudioDecodedByteCount === 0
+                ) {
+                  void repairAudioWithFFmpeg();
+                }
+              }}
+              onPlay={handlePlay}
+              onPause={handlePause}
+              onSeeked={handleSeeked}
+              onError={() =>
+                setCodecError(
+                  "This browser cannot natively decode this file's video/audio codec (common with some .mkv HEVC/AC3 files). Try Chrome/Edge, or play it in VLC/MPV and use Screen Share."
+                )
+              }
+              className="h-full w-full cursor-pointer bg-black object-contain"
+            />
+          ) : (
+            <div
+              onClick={() => fileInputRef.current?.click()}
+              className={`mx-4 flex max-w-md cursor-pointer flex-col items-center rounded-2xl border-2 border-dashed px-6 py-7 text-center transition ${
+                isDragging
+                  ? "border-amber-500 bg-amber-500/10"
+                  : "border-white/15 bg-[#121317]/70 hover:border-amber-500/40 hover:bg-[#121317]"
+              }`}
+            >
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#1A1B21] text-amber-500 shadow-lg">
+                <FileVideo className="h-6 w-6" />
+              </div>
+              <h2 className="font-heading text-sm font-semibold text-zinc-100 sm:text-base">
+                Drop a Local Video or Click to Browse
+              </h2>
+              <p className="mt-1.5 text-xs text-zinc-400">
+                Select the same local video file on each device for zero-lag
+                synced playback (
+                <code className="font-mono text-zinc-300">.mp4</code>,{" "}
+                <code className="font-mono text-zinc-300">.webm</code>,{" "}
+                <code className="font-mono text-zinc-300">.mkv</code>,{" "}
+                <code className="font-mono text-zinc-300">.mov</code>).
+              </p>
+              <div className="mt-3.5 flex items-start gap-1.5 rounded-lg border border-white/10 bg-zinc-950/70 px-3 py-2 text-left text-[11px] text-zinc-400">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                <span>
+                  Guests without the file? Ask the host to use{" "}
+                  <strong className="text-zinc-200">Screen Share</strong>{" "}
+                  instead.
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+);
+
+export default LocalFilePlayer;

@@ -1,0 +1,2084 @@
+"use client";
+
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import Link from "next/link";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import {
+  LiveKitRoom,
+  RoomAudioRenderer,
+  VideoTrack,
+  isTrackReference,
+  useIsSpeaking,
+  useLocalParticipant,
+  useMaybeRoomContext,
+  useParticipants,
+  useRoomContext,
+  useTracks,
+} from "@livekit/components-react";
+import {
+  ConnectionState,
+  MediaDeviceFailure,
+  Participant,
+  RemoteAudioTrack,
+  Track,
+  VideoPresets,
+} from "livekit-client";
+import {
+  AlertTriangle,
+  AudioLines,
+  Check,
+  Copy,
+  FileVideo,
+  Film,
+  Maximize2,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Minimize2,
+  Monitor,
+  MonitorOff,
+  MonitorPlay,
+  MonitorUp,
+  PanelRightClose,
+  PanelRightOpen,
+  Pause,
+  Pencil,
+  PhoneOff,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Users,
+  Video,
+  VideoOff,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import SyncedPlayer, {
+  type CinemaPlayerHandle,
+} from "@/components/SyncedPlayer";
+import RoomChat from "@/components/RoomChat";
+import LocalFilePlayer from "@/components/LocalFilePlayer";
+import ProfileModal from "@/components/ProfileModal";
+import {
+  UserAvatar,
+  loadStoredProfile,
+  saveStoredProfile,
+  type UserProfile,
+} from "@/lib/avatars";
+
+type StageMode = "link" | "screen" | "file";
+type MobileTab = "chat" | "participants";
+
+function formatDuration(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return "0:00";
+  const rounded = Math.floor(totalSeconds);
+  const hours = Math.floor(rounded / 3600);
+  const minutes = Math.floor((rounded % 3600) / 60);
+  const seconds = rounded % 60;
+  const paddedSec = seconds.toString().padStart(2, "0");
+  if (hours > 0) {
+    return `${hours}:${minutes.toString().padStart(2, "0")}:${paddedSec}`;
+  }
+  return `${minutes}:${paddedSec}`;
+}
+
+interface TheaterContentProps {
+  roomId: string;
+  profile: UserProfile;
+  onUpdateProfile: (next: UserProfile) => void;
+  isHost: boolean;
+  hasLiveKit: boolean;
+  liveKitError: string | null;
+  onDismissLiveKitError: () => void;
+  onlineCount: number;
+  onOnlineCountChange: (count: number) => void;
+  onLeave: () => void;
+}
+
+function ScreenShareStage({
+  onStartHint,
+  isFullscreen = false,
+}: {
+  onStartHint?: boolean;
+  isFullscreen?: boolean;
+}) {
+  const screenTracks = useTracks(
+    [{ source: Track.Source.ScreenShare, withPlaceholder: false }],
+    { onlySubscribed: false }
+  );
+
+  const activeTrack = screenTracks[0];
+
+  if (activeTrack && isTrackReference(activeTrack)) {
+    return (
+      <div
+        data-video-surface="true"
+        className={`relative flex w-full items-center justify-center bg-black ${
+          isFullscreen ? "h-full" : "aspect-video lg:aspect-auto lg:h-full"
+        }`}
+      >
+        <VideoTrack
+          trackRef={activeTrack}
+          className="h-full w-full object-contain"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`flex w-full flex-col items-center justify-center bg-[#050507] px-6 text-center ${
+        isFullscreen ? "h-full" : "aspect-video lg:aspect-auto lg:h-full"
+      }`}
+    >
+      <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121317] text-amber-500 shadow-lg">
+        <MonitorPlay className="h-6 w-6" />
+      </div>
+      <h2 className="font-heading text-base font-semibold text-zinc-100 sm:text-lg">
+        No Screen Share Active
+      </h2>
+      <p className="mt-1 max-w-md text-xs text-zinc-400 sm:text-sm">
+        Click <strong className="text-zinc-200">Share Screen</strong> below to
+        stream in 1080p.
+      </p>
+      <div className="mt-3 inline-flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200 sm:text-xs">
+        <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+        <span>
+          Check <strong>&ldquo;Also share tab/system audio&rdquo;</strong> so
+          everyone hears the stream.
+        </span>
+      </div>
+      {onStartHint && (
+        <p className="mt-2.5 text-[11px] text-zinc-500">
+          Connect LiveKit credentials in{" "}
+          <code className="rounded bg-[#121317] px-1 py-0.5 font-mono text-zinc-400">
+            .env.local
+          </code>{" "}
+          to enable screen sharing.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function parseParticipantMetadata(metadata?: string): {
+  avatar?: string;
+  displayName?: string;
+} {
+  if (!metadata) return {};
+  try {
+    const parsed = JSON.parse(metadata) as {
+      avatar?: unknown;
+      displayName?: unknown;
+    };
+    return {
+      avatar: typeof parsed.avatar === "string" ? parsed.avatar : undefined,
+      displayName:
+        typeof parsed.displayName === "string" ? parsed.displayName : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function ParticipantAvatarTile({
+  participant,
+  cameraTrack,
+  onEditOwnProfile,
+}: {
+  participant: Participant;
+  cameraTrack?: ReturnType<typeof useTracks>[number];
+  onEditOwnProfile?: () => void;
+}) {
+  const isSpeaking = useIsSpeaking(participant);
+  const meta = parseParticipantMetadata(participant.metadata);
+  const displayName =
+    meta.displayName || participant.name || participant.identity || "Guest";
+  const hasLiveVideo =
+    cameraTrack &&
+    isTrackReference(cameraTrack) &&
+    !cameraTrack.publication.isMuted;
+
+  if (hasLiveVideo) {
+    return (
+      <div
+        className={`group relative col-span-3 aspect-video overflow-hidden rounded-xl border bg-[#1B1C22] transition ${
+          isSpeaking
+            ? "border-amber-500/70 shadow-[0_0_16px_-2px_rgba(245,158,11,0.45)]"
+            : "border-white/[0.06]"
+        }`}
+      >
+        <VideoTrack
+          trackRef={cameraTrack}
+          className="h-full w-full object-cover"
+        />
+        {isSpeaking && (
+          <span
+            title="Speaking"
+            className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#09090B]/75 text-amber-400 backdrop-blur"
+          >
+            <AudioLines className="h-3 w-3 animate-pulse" />
+          </span>
+        )}
+        {participant.isLocal && onEditOwnProfile && (
+          <button
+            type="button"
+            onClick={onEditOwnProfile}
+            title="Edit profile"
+            aria-label="Edit your profile"
+            className="absolute bottom-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-[#09090B]/80 text-zinc-200 opacity-80 backdrop-blur transition hover:border-amber-500/50 hover:text-amber-400 sm:opacity-0 sm:group-hover:opacity-100"
+          >
+            <Pencil className="h-3 w-3" />
+          </button>
+        )}
+        <span className="absolute bottom-1.5 left-1.5 max-w-[75%] truncate rounded-md bg-[#09090B]/75 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 backdrop-blur">
+          {displayName}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`group relative flex flex-col items-center justify-center gap-1.5 rounded-xl border bg-[#1B1C22] p-2.5 transition ${
+        isSpeaking
+          ? "border-amber-500/60 shadow-[0_0_14px_-2px_rgba(245,158,11,0.45)]"
+          : "border-white/[0.06]"
+      }`}
+    >
+      <div className="relative">
+        <UserAvatar
+          name={displayName}
+          avatar={meta.avatar}
+          size="md"
+          className={`ring-2 transition ${
+            isSpeaking
+              ? "ring-amber-400 shadow-[0_0_14px_rgba(245,158,11,0.6)]"
+              : "ring-amber-500/80"
+          }`}
+        />
+        {participant.isLocal && onEditOwnProfile && (
+          <button
+            type="button"
+            onClick={onEditOwnProfile}
+            title="Edit your profile"
+            aria-label="Edit your profile"
+            className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border border-white/15 bg-[#121317] text-amber-400 shadow transition hover:scale-110 hover:bg-zinc-800 sm:opacity-0 sm:group-hover:opacity-100"
+          >
+            <Pencil className="h-2.5 w-2.5" />
+          </button>
+        )}
+      </div>
+
+      {isSpeaking && (
+        <span
+          title="Speaking"
+          className="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#09090B]/80 text-amber-400"
+        >
+          <AudioLines className="h-2.5 w-2.5 animate-pulse" />
+        </span>
+      )}
+
+      <span className="max-w-full truncate text-center text-[11px] font-medium text-zinc-300">
+        {displayName}
+      </span>
+    </div>
+  );
+}
+
+function WebcamGrid({
+  onEditOwnProfile,
+}: {
+  onEditOwnProfile: () => void;
+}) {
+  const participants = useParticipants();
+  const cameraTracks = useTracks(
+    [{ source: Track.Source.Camera, withPlaceholder: false }],
+    { onlySubscribed: false }
+  );
+
+  return (
+    <div className="grid max-h-full w-full grid-cols-3 content-start gap-2.5 overflow-y-auto p-3">
+      {participants.map((p) => {
+        const camTrack = cameraTracks.find(
+          (t) => t.participant.identity === p.identity
+        );
+        return (
+          <ParticipantAvatarTile
+            key={p.identity}
+            participant={p}
+            cameraTrack={camTrack}
+            onEditOwnProfile={p.isLocal ? onEditOwnProfile : undefined}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function ScreenShareAudioController({
+  volume,
+  muted,
+}: {
+  volume: number;
+  muted: boolean;
+}) {
+  const audioTracks = useTracks(
+    [{ source: Track.Source.ScreenShareAudio, withPlaceholder: false }],
+    { onlySubscribed: true }
+  );
+
+  useEffect(() => {
+    const effectiveVol = muted ? 0 : volume;
+    for (const ref of audioTracks) {
+      if (isTrackReference(ref) && ref.publication.track) {
+        const track = ref.publication.track;
+        if (track instanceof RemoteAudioTrack) {
+          track.setVolume(effectiveVol);
+        }
+      }
+    }
+  }, [audioTracks, volume, muted]);
+
+  return null;
+}
+
+function ScreenShareWatcher({
+  onScreenStateChange,
+}: {
+  onScreenStateChange: (active: boolean, isRemote: boolean) => void;
+}) {
+  const room = useRoomContext();
+  const screenTracks = useTracks(
+    [{ source: Track.Source.ScreenShare, withPlaceholder: false }],
+    { onlySubscribed: false }
+  );
+
+  useEffect(() => {
+    const active = screenTracks.length > 0;
+    const isRemote = screenTracks.some(
+      (t) => t.participant.identity !== room.localParticipant.identity
+    );
+    onScreenStateChange(active, isRemote);
+  }, [screenTracks, room.localParticipant.identity, onScreenStateChange]);
+
+  return null;
+}
+
+function formatMediaError(err: unknown, deviceLabel: string): string {
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  const name = err instanceof Error ? err.name : "";
+
+  if (
+    name === "NotAllowedError" ||
+    message.toLowerCase().includes("permission") ||
+    message.toLowerCase().includes("denied")
+  ) {
+    return `${deviceLabel} permission was denied. Allow access in your browser site settings and try again.`;
+  }
+  if (
+    name === "NotFoundError" ||
+    message.toLowerCase().includes("not found") ||
+    message.toLowerCase().includes("requested device not found")
+  ) {
+    return `No ${deviceLabel.toLowerCase()} hardware was detected on this device.`;
+  }
+  if (name === "NotReadableError") {
+    return `${deviceLabel} is currently in use by another application.`;
+  }
+  return message || `Unable to toggle ${deviceLabel.toLowerCase()}.`;
+}
+
+function MediaControlBar({
+  onLeave,
+  isTheaterMode,
+  onToggleTheaterMode,
+}: {
+  onLeave: () => void;
+  isTheaterMode: boolean;
+  onToggleTheaterMode: () => void;
+}) {
+  const room = useRoomContext();
+  const {
+    localParticipant,
+    isMicrophoneEnabled,
+    isCameraEnabled,
+    isScreenShareEnabled,
+  } = useLocalParticipant();
+
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+
+  const isConnected = room.state === ConnectionState.Connected;
+
+  const toggleMic = async () => {
+    if (!isConnected) {
+      setMediaError("Still connecting to LiveKit room. Please wait a moment.");
+      return;
+    }
+    setMediaError(null);
+    setPendingAction("mic");
+    try {
+      await localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+    } catch (err) {
+      setMediaError(formatMediaError(err, "Microphone"));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const toggleCamera = async () => {
+    if (!isConnected) {
+      setMediaError("Still connecting to LiveKit room. Please wait a moment.");
+      return;
+    }
+    setMediaError(null);
+    setPendingAction("camera");
+    try {
+      await localParticipant.setCameraEnabled(!isCameraEnabled);
+    } catch (err) {
+      setMediaError(formatMediaError(err, "Camera"));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const toggleScreenShare = async () => {
+    if (!isConnected) {
+      setMediaError("Still connecting to LiveKit room. Please wait a moment.");
+      return;
+    }
+    setMediaError(null);
+    setPendingAction("screen");
+    try {
+      await localParticipant.setScreenShareEnabled(!isScreenShareEnabled, {
+        audio: true,
+        resolution: VideoPresets.h1080.resolution,
+      });
+    } catch (err) {
+      setMediaError(formatMediaError(err, "Screen Share"));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleLeaveRoom = async () => {
+    try {
+      await room.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    onLeave();
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {mediaError && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-400" />
+            <span>{mediaError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMediaError(null)}
+            aria-label="Dismiss error"
+            className="rounded p-0.5 text-red-300 hover:bg-red-900/60"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="grid grid-cols-4 gap-2 px-3 py-2.5 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-2 lg:p-0">
+        <button
+          type="button"
+          onClick={() => void toggleMic()}
+          disabled={pendingAction === "mic"}
+          aria-label={isMicrophoneEnabled ? "Mute microphone" : "Unmute microphone"}
+          className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+            isMicrophoneEnabled
+              ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+              : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
+          }`}
+        >
+          {isMicrophoneEnabled ? (
+            <Mic className="h-4 w-4 text-amber-400" />
+          ) : (
+            <MicOff className="h-4 w-4 text-zinc-400" />
+          )}
+          <span className="hidden lg:inline">
+            {isMicrophoneEnabled ? "Mic On" : "Mic Off"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void toggleCamera()}
+          disabled={pendingAction === "camera"}
+          aria-label={isCameraEnabled ? "Turn camera off" : "Turn camera on"}
+          className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+            isCameraEnabled
+              ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+              : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
+          }`}
+        >
+          {isCameraEnabled ? (
+            <Video className="h-4 w-4 text-amber-400" />
+          ) : (
+            <VideoOff className="h-4 w-4 text-zinc-400" />
+          )}
+          <span className="hidden lg:inline">
+            {isCameraEnabled ? "Cam On" : "Cam Off"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void toggleScreenShare()}
+          disabled={pendingAction === "screen"}
+          aria-label={isScreenShareEnabled ? "Stop screen share" : "Share screen"}
+          className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+            isScreenShareEnabled
+              ? "border-amber-500/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+              : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
+          }`}
+        >
+          {isScreenShareEnabled ? (
+            <MonitorOff className="h-4 w-4 text-amber-400" />
+          ) : (
+            <MonitorUp className="h-4 w-4 text-zinc-400" />
+          )}
+          <span className="hidden lg:inline">
+            {isScreenShareEnabled ? "Stop Share" : "Share Screen"}
+          </span>
+        </button>
+
+        {isTheaterMode && (
+          <button
+            type="button"
+            onClick={onToggleTheaterMode}
+            className="hidden items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#18191F] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 lg:inline-flex"
+          >
+            <PanelRightOpen className="h-4 w-4 text-amber-400" />
+            <span>Show Chat &amp; Cams</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => void handleLeaveRoom()}
+          aria-label="Leave room"
+          className="flex h-10 items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#18191F] text-xs font-medium text-red-300 transition hover:border-red-500/30 hover:bg-red-500/15 active:scale-[0.98] lg:h-auto lg:border-red-500/30 lg:bg-red-500/15 lg:px-3.5 lg:py-2"
+        >
+          <PhoneOff className="h-4 w-4 text-red-400" />
+          <span className="hidden lg:inline">Leave</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TheaterContent({
+  roomId,
+  profile,
+  onUpdateProfile,
+  isHost,
+  hasLiveKit,
+  liveKitError,
+  onDismissLiveKitError,
+  onlineCount,
+  onOnlineCountChange,
+  onLeave,
+}: TheaterContentProps) {
+  const maybeRoom = useMaybeRoomContext();
+  const username = profile.displayName;
+
+  const [stageMode, setStageMode] = useState<StageMode>("link");
+  const [hasActiveScreenShare, setHasActiveScreenShare] = useState(false);
+  const [isTheaterMode, setIsTheaterMode] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
+  const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+
+  // Cinema control bar state
+  const [linkPlaying, setLinkPlaying] = useState(false);
+  const [filePlaying, setFilePlaying] = useState(false);
+  const [isLinkYouTube, setIsLinkYouTube] = useState(false);
+  const [linkTime, setLinkTime] = useState({ current: 0, duration: 0 });
+  const [fileTime, setFileTime] = useState({ current: 0, duration: 0 });
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [skipFeedback, setSkipFeedback] = useState<"left" | "right" | null>(
+    null
+  );
+  const [centerFlash, setCenterFlash] = useState<"play" | "pause" | null>(null);
+
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const linkPlayerRef = useRef<CinemaPlayerHandle | null>(null);
+  const filePlayerRef = useRef<CinemaPlayerHandle | null>(null);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapZoneRef = useRef<"left" | "center" | "right">("center");
+  const skipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stageModeRef = useRef<StageMode>(stageMode);
+  const prevScreenActiveRef = useRef(false);
+  const linkTimeRef = useRef(linkTime);
+  const fileTimeRef = useRef(fileTime);
+
+  useEffect(() => {
+    linkTimeRef.current = linkTime;
+  }, [linkTime]);
+
+  useEffect(() => {
+    fileTimeRef.current = fileTime;
+  }, [fileTime]);
+
+  const isActivePlaying =
+    stageMode === "link"
+      ? linkPlaying
+      : stageMode === "file"
+      ? filePlaying
+      : hasActiveScreenShare;
+
+  useEffect(() => {
+    stageModeRef.current = stageMode;
+  }, [stageMode]);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      const fs = Boolean(document.fullscreenElement);
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+      }
+      setIsFullscreen(fs);
+      setControlsVisible(!fs);
+    };
+    document.addEventListener("fullscreenchange", handleFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFsChange);
+    };
+  }, []);
+
+  const scheduleHideControls = useCallback(
+    (currentlyPlaying: boolean, delayMs = 2500) => {
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+      }
+      if (currentlyPlaying || isFullscreen) {
+        hideTimerRef.current = setTimeout(() => {
+          setControlsVisible(false);
+        }, delayMs);
+      }
+    },
+    [isFullscreen]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      if (tapTimerRef.current) clearTimeout(tapTimerRef.current);
+      if (skipTimerRef.current) clearTimeout(skipTimerRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  const triggerSkipFeedback = useCallback((side: "left" | "right") => {
+    if (skipTimerRef.current) clearTimeout(skipTimerRef.current);
+    setSkipFeedback(side);
+    skipTimerRef.current = setTimeout(() => {
+      setSkipFeedback(null);
+    }, 600);
+  }, []);
+
+  const triggerCenterFlash = useCallback((type: "play" | "pause") => {
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    setCenterFlash(type);
+    flashTimerRef.current = setTimeout(() => {
+      setCenterFlash(null);
+    }, 500);
+  }, []);
+
+  const handleStageActivity = useCallback(() => {
+    if (isFullscreen) return;
+    setControlsVisible(true);
+    scheduleHideControls(isActivePlaying, 2500);
+  }, [isFullscreen, isActivePlaying, scheduleHideControls]);
+
+  const handleToggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await stageContainerRef.current?.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen errors if blocked by browser policy
+    }
+  };
+
+  const handleScreenStateChange = useCallback(
+    (active: boolean, isRemote: boolean) => {
+      setHasActiveScreenShare(active);
+      if (!prevScreenActiveRef.current && active) {
+        if (isRemote || stageModeRef.current !== "file") {
+          setStageMode("screen");
+        }
+      } else if (prevScreenActiveRef.current && !active) {
+        if (stageModeRef.current === "screen") {
+          setStageMode("link");
+        }
+      }
+      prevScreenActiveRef.current = active;
+    },
+    []
+  );
+
+  const handleCopyInvite = async () => {
+    try {
+      const inviteUrl = `${window.location.origin}/room/${roomId}`;
+      await navigator.clipboard.writeText(inviteUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Ignore clipboard permission issues
+    }
+  };
+
+  const handleCopyRoomCode = async () => {
+    try {
+      await navigator.clipboard.writeText(roomId);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Ignore clipboard permission issues
+    }
+  };
+
+  const handleTogglePlay = useCallback(() => {
+    if (stageModeRef.current === "link") {
+      linkPlayerRef.current?.togglePlay();
+    } else if (stageModeRef.current === "file") {
+      filePlayerRef.current?.togglePlay();
+    }
+  }, []);
+
+  const handleSeek = useCallback(
+    (seconds: number) => {
+      if (stageModeRef.current === "link") {
+        linkPlayerRef.current?.seekTo(seconds);
+        setLinkTime((prev) => ({ ...prev, current: seconds }));
+      } else if (stageModeRef.current === "file") {
+        filePlayerRef.current?.seekTo(seconds);
+        setFileTime((prev) => ({ ...prev, current: seconds }));
+      }
+    },
+    []
+  );
+
+  const handleSkip = useCallback(
+    (deltaSeconds: number) => {
+      if (!isHost) return;
+      const mode = stageModeRef.current;
+      if (mode !== "link" && mode !== "file") return;
+
+      const active = mode === "file" ? fileTimeRef.current : linkTimeRef.current;
+      const target = Math.max(
+        0,
+        active.duration > 0
+          ? Math.min(active.duration, active.current + deltaSeconds)
+          : active.current + deltaSeconds
+      );
+      handleSeek(target);
+    },
+    [isHost, handleSeek]
+  );
+
+  const handleStageClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      const isVideoSurface =
+        target?.tagName === "VIDEO" ||
+        Boolean(target?.closest('[data-video-surface="true"]'));
+      if (!isVideoSurface) return;
+
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+      const zone: "left" | "center" | "right" =
+        relX < 0.35 ? "left" : relX > 0.65 ? "right" : "center";
+
+      const canControlPlayback =
+        stageModeRef.current === "file" ||
+        (stageModeRef.current === "link" && !isLinkYouTube);
+
+      const runSingleTap = () => {
+        if (isFullscreen) {
+          if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+          if (!controlsVisible) {
+            setControlsVisible(true);
+            hideTimerRef.current = setTimeout(() => {
+              setControlsVisible(false);
+            }, 3000);
+          } else if (zone === "center" && canControlPlayback) {
+            handleTogglePlay();
+            triggerCenterFlash(isActivePlaying ? "pause" : "play");
+            hideTimerRef.current = setTimeout(() => {
+              setControlsVisible(false);
+            }, 3000);
+          } else {
+            setControlsVisible(false);
+          }
+        } else if (canControlPlayback) {
+          handleTogglePlay();
+          triggerCenterFlash(isActivePlaying ? "pause" : "play");
+        }
+      };
+
+      // Guests cannot double-tap skip, so handle single tap immediately
+      if (!isHost || !canControlPlayback) {
+        runSingleTap();
+        return;
+      }
+
+      if (tapTimerRef.current) {
+        clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+        const effectiveZone =
+          zone !== "center" ? zone : lastTapZoneRef.current;
+        if (effectiveZone === "left") {
+          handleSkip(-10);
+          triggerSkipFeedback("left");
+        } else if (effectiveZone === "right") {
+          handleSkip(10);
+          triggerSkipFeedback("right");
+        }
+        return;
+      }
+
+      lastTapZoneRef.current = zone;
+      tapTimerRef.current = setTimeout(() => {
+        tapTimerRef.current = null;
+        runSingleTap();
+      }, 240);
+    },
+    [
+      isHost,
+      isLinkYouTube,
+      isFullscreen,
+      controlsVisible,
+      isActivePlaying,
+      handleTogglePlay,
+      handleSkip,
+      triggerCenterFlash,
+      triggerSkipFeedback,
+    ]
+  );
+
+  useEffect(() => {
+    if (!isHost) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleSkip(-10);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        handleSkip(10);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isHost, handleSkip]);
+
+  const handleLinkTimeUpdate = useCallback(
+    (current: number, duration: number) => {
+      setLinkTime({ current, duration });
+    },
+    []
+  );
+
+  const handleFileTimeUpdate = useCallback(
+    (current: number, duration: number) => {
+      setFileTime({ current, duration });
+    },
+    []
+  );
+
+  const handleVolumeChange = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    setVolume(clamped);
+    if (clamped > 0 && muted) {
+      setMuted(false);
+      linkPlayerRef.current?.setMuted(false);
+      filePlayerRef.current?.setMuted(false);
+    }
+    linkPlayerRef.current?.setVolume(clamped);
+    filePlayerRef.current?.setVolume(clamped);
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    linkPlayerRef.current?.setMuted(nextMuted);
+    filePlayerRef.current?.setMuted(nextMuted);
+  };
+
+  const handleProfileSave = useCallback(
+    (next: UserProfile) => {
+      onUpdateProfile(next);
+      setShowProfileModal(false);
+      if (maybeRoom && maybeRoom.state === ConnectionState.Connected) {
+        void maybeRoom.localParticipant
+          .setMetadata(
+            JSON.stringify({
+              avatar: next.avatar,
+              displayName: next.displayName,
+            })
+          )
+          .catch(() => {});
+      }
+    },
+    [maybeRoom, onUpdateProfile]
+  );
+
+  const showOverlayBar = isFullscreen
+    ? controlsVisible
+    : controlsVisible || !isActivePlaying;
+
+  return (
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#0B0A09] text-zinc-100">
+      {hasLiveKit && (
+        <>
+          <RoomAudioRenderer />
+          <ScreenShareWatcher onScreenStateChange={handleScreenStateChange} />
+          <ScreenShareAudioController volume={volume} muted={muted} />
+        </>
+      )}
+
+      {/* Desktop Grouped Pill Header */}
+      <header className="hidden shrink-0 items-center justify-between gap-4 px-4 pt-3 lg:flex">
+        {/* Left unified pill container */}
+        <div className="flex items-center gap-3 rounded-xl border border-white/[0.08] bg-[#141417] px-3 py-1.5">
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 font-heading text-lg font-extrabold tracking-tight text-white transition hover:opacity-80"
+          >
+            <span className="h-2 w-2 rounded-full bg-amber-500 shadow-[0_0_8px_#f59e0b]" />
+            <span>
+              huss<span className="text-amber-500">.</span>
+            </span>
+          </Link>
+
+          <div className="h-4 w-px bg-white/[0.08]" />
+
+          <button
+            type="button"
+            onClick={() => void handleCopyRoomCode()}
+            title="Click to copy room code"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1C1D22] px-2.5 py-1 font-mono text-xs font-semibold tracking-wider text-zinc-200 transition hover:bg-[#25262E]"
+          >
+            <span>{roomId}</span>
+            {copiedCode ? (
+              <Check className="h-3 w-3 text-amber-400" />
+            ) : (
+              <Copy className="h-3 w-3 text-zinc-500" />
+            )}
+          </button>
+
+          <span
+            title="Online members"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1C1D22] px-2.5 py-1 text-xs font-medium text-zinc-300"
+          >
+            <Users className="h-3.5 w-3.5 text-amber-400" />
+            {onlineCount}
+          </span>
+        </div>
+
+        {/* Center unified pill container */}
+        <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141417] p-1">
+          <button
+            type="button"
+            onClick={() => setStageMode("link")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+              stageMode === "link"
+                ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Film className="h-3.5 w-3.5" />
+            <span>Link Sync</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setStageMode("screen")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+              stageMode === "screen"
+                ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Monitor className="h-3.5 w-3.5" />
+            <span>Screen Share</span>
+            {hasActiveScreenShare && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"
+                title="Screen share active"
+              />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setStageMode("file")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+              stageMode === "file"
+                ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <FileVideo className="h-3.5 w-3.5" />
+            <span>Local File</span>
+          </button>
+        </div>
+
+        {/* Right unified pill container */}
+        <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#141417] p-1.5">
+          <button
+            type="button"
+            onClick={() => setShowProfileModal(true)}
+            title="Edit profile & avatar"
+            aria-label="Edit profile"
+            className="flex items-center gap-1.5 rounded-lg bg-[#1D1E24] px-2 py-1 text-xs font-medium text-zinc-200 transition hover:bg-[#25262E]"
+          >
+            <UserAvatar
+              name={username}
+              avatar={profile.avatar}
+              size="sm"
+              className="!h-5 !w-5 !text-[9px] ring-1 ring-amber-500/70"
+            />
+            <span className="max-w-[80px] truncate">{username}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsTheaterMode((prev) => !prev)}
+            title={isTheaterMode ? "Exit Theater Mode" : "Expand Theater Mode"}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              isTheaterMode
+                ? "bg-amber-500/20 text-amber-200"
+                : "bg-[#1D1E24] text-zinc-200 hover:bg-[#25262E]"
+            }`}
+          >
+            {isTheaterMode ? (
+              <PanelRightOpen className="h-3.5 w-3.5 text-amber-400" />
+            ) : (
+              <PanelRightClose className="h-3.5 w-3.5 text-zinc-400" />
+            )}
+            <span>Theater</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopyInvite}
+            className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3.5 w-3.5" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" />
+                <span>Invite</span>
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile 2-Row Header */}
+      <header className="flex shrink-0 flex-col gap-2 bg-[#0E0E11] px-3 pb-2 pt-2.5 lg:hidden">
+        {/* Row 1: Glowing Amber Dot + Wordmark + Profile Button */}
+        <div className="flex items-center justify-between">
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 font-heading text-lg font-extrabold tracking-tight text-white"
+          >
+            <span className="h-2 w-2 rounded-full bg-amber-500 shadow-[0_0_8px_#f59e0b]" />
+            <span>
+              huss<span className="text-amber-500">.</span>
+            </span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => setShowProfileModal(true)}
+            title="Edit profile & avatar"
+            aria-label="Edit profile"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#141417] px-2 py-1 text-[11px] font-medium text-zinc-200"
+          >
+            <UserAvatar
+              name={username}
+              avatar={profile.avatar}
+              size="sm"
+              className="!h-5 !w-5 !text-[9px] ring-1 ring-amber-500/70"
+            />
+            <span className="max-w-[90px] truncate">{username}</span>
+          </button>
+        </div>
+
+        {/* Row 2: [Room Code | Count] left + [Mode Switcher | Amber Invite] right */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
+            <button
+              type="button"
+              onClick={() => void handleCopyRoomCode()}
+              title="Click to copy room code"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] font-semibold tracking-wider text-zinc-200"
+            >
+              <span>{roomId}</span>
+              {copiedCode && <Check className="h-3 w-3 text-amber-400" />}
+            </button>
+            <span className="inline-flex items-center gap-1 rounded-lg bg-[#1C1D22] px-2 py-1 text-[11px] font-medium text-zinc-300">
+              <Users className="h-3 w-3 text-amber-400" />
+              {onlineCount}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-0.5 rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
+              <button
+                type="button"
+                onClick={() => setStageMode("link")}
+                aria-label="Link Sync"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "link"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setStageMode("screen")}
+                aria-label="Screen Share"
+                className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "screen"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                {hasActiveScreenShare && (
+                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setStageMode("file")}
+                aria-label="Local File"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "file"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <FileVideo className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCopyInvite}
+              title="Copy Invite Link"
+              aria-label="Copy Invite Link"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-zinc-950 transition hover:bg-amber-400"
+            >
+              {copied ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Theater Body */}
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:gap-4 lg:p-4">
+        {/* Stage Column */}
+        <div
+          className={`flex shrink-0 flex-col bg-[#0B0A09] lg:min-h-0 lg:flex-1 ${
+            isTheaterMode ? "lg:w-full" : "lg:w-3/4"
+          }`}
+        >
+          {liveKitError && (
+            <div className="mb-0 flex items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200 lg:mb-2 lg:rounded-xl lg:border">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>{liveKitError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onDismissLiveKitError}
+                aria-label="Dismiss warning"
+                className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Relative wrapper for Desktop Ambient Amber Backlight Halo */}
+          <div
+            className={`relative ${
+              isFullscreen
+                ? "h-full w-full"
+                : "h-auto w-full lg:h-full lg:min-h-0 lg:flex-1"
+            }`}
+          >
+            {/* Visible warm amber radial backlight halo behind rounded desktop stage */}
+            {!isFullscreen && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-4 hidden rounded-3xl bg-[radial-gradient(ellipse_at_center,rgba(245,158,11,0.22)_0%,rgba(245,158,11,0.06)_50%,transparent_75%)] blur-2xl lg:block"
+              />
+            )}
+
+            {/* Cinema Stage Container */}
+            <div
+              ref={stageContainerRef}
+              onMouseMove={handleStageActivity}
+              onMouseEnter={handleStageActivity}
+              onClick={handleStageClick}
+              className={`relative overflow-hidden bg-[#050507] ${
+                isFullscreen
+                  ? `h-full w-full ${!controlsVisible ? "cursor-none" : ""}`
+                  : "h-auto w-full lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
+              }`}
+            >
+
+            <div
+              className={
+                stageMode === "link"
+                  ? `relative z-10 w-full ${isFullscreen ? "h-full" : "lg:h-full"}`
+                  : "hidden"
+              }
+            >
+              <SyncedPlayer
+                ref={linkPlayerRef}
+                roomId={roomId}
+                username={username}
+                isHost={isHost}
+                isFullscreen={isFullscreen}
+                onPlayingChange={setLinkPlaying}
+                onTimeUpdate={handleLinkTimeUpdate}
+                onMediaTypeChange={setIsLinkYouTube}
+              />
+            </div>
+
+            {stageMode === "screen" && (
+              <div
+                className={`relative z-10 w-full ${
+                  isFullscreen ? "h-full" : "lg:h-full"
+                }`}
+              >
+                {hasLiveKit ? (
+                  <ScreenShareStage isFullscreen={isFullscreen} />
+                ) : (
+                  <ScreenShareStage onStartHint isFullscreen={isFullscreen} />
+                )}
+              </div>
+            )}
+
+            <div
+              className={
+                stageMode === "file"
+                  ? `relative z-10 w-full ${isFullscreen ? "h-full" : "lg:h-full"}`
+                  : "hidden"
+              }
+            >
+              <LocalFilePlayer
+                ref={filePlayerRef}
+                roomId={roomId}
+                username={username}
+                isFullscreen={isFullscreen}
+                onPlayingChange={setFilePlaying}
+                onTimeUpdate={handleFileTimeUpdate}
+              />
+            </div>
+
+            {/* Host Double-Tap -10s / +10s Visual Feedback */}
+            {skipFeedback === "left" && (
+              <div className="pointer-events-none absolute inset-y-0 left-0 z-30 flex w-[35%] items-center justify-center bg-gradient-to-r from-amber-500/15 to-transparent">
+                <div className="flex items-center gap-1.5 rounded-full border border-white/15 bg-[#14151A]/90 px-3.5 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur-md">
+                  <RotateCcw className="h-4 w-4 text-amber-400" />
+                  <span>-10s</span>
+                </div>
+              </div>
+            )}
+
+            {skipFeedback === "right" && (
+              <div className="pointer-events-none absolute inset-y-0 right-0 z-30 flex w-[35%] items-center justify-center bg-gradient-to-l from-amber-500/15 to-transparent">
+                <div className="flex items-center gap-1.5 rounded-full border border-white/15 bg-[#14151A]/90 px-3.5 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur-md">
+                  <span>+10s</span>
+                  <RotateCw className="h-4 w-4 text-amber-400" />
+                </div>
+              </div>
+            )}
+
+            {/* Brief Center Play/Pause Flash (500ms) */}
+            {centerFlash && !(isFullscreen && showOverlayBar) && (
+              <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-full border border-white/15 bg-[#14151A]/85 text-white shadow-2xl backdrop-blur-md">
+                  {centerFlash === "play" ? (
+                    <Play className="h-6 w-6 translate-x-0.5 fill-current" />
+                  ) : (
+                    <Pause className="h-6 w-6 fill-current" />
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Fullscreen Center Play/Pause Overlay Button */}
+            {isFullscreen &&
+              showOverlayBar &&
+              stageMode !== "screen" &&
+              !(stageMode === "link" && isLinkYouTube) && (
+                <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleTogglePlay();
+                      scheduleHideControls(isActivePlaying, 3000);
+                    }}
+                    aria-label={isActivePlaying ? "Pause" : "Play"}
+                    className="pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full border border-white/20 bg-[#14151A]/80 text-white shadow-2xl backdrop-blur-md transition hover:scale-105 hover:bg-[#1A1B21] active:scale-95"
+                  >
+                    {isActivePlaying ? (
+                      <Pause className="h-6 w-6 fill-current" />
+                    ) : (
+                      <Play className="h-6 w-6 translate-x-0.5 fill-current" />
+                    )}
+                  </button>
+                </div>
+              )}
+
+            {/* YouTube Mode: rely on YouTube's native fullscreen control so nothing overlaps the URL bar */}
+            {stageMode === "link" && isLinkYouTube ? null : (
+              /* Auto-hiding Glassmorphic Cinema Control Bar (Desktop, and all screens in Fullscreen) */
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isFullscreen) {
+                    scheduleHideControls(isActivePlaying, 3000);
+                  }
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  if (isFullscreen) {
+                    scheduleHideControls(isActivePlaying, 3000);
+                  }
+                }}
+                onMouseEnter={() => {
+                  if (isFullscreen) return;
+                  if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+                  setControlsVisible(true);
+                }}
+                onMouseLeave={() => {
+                  if (isFullscreen) return;
+                  scheduleHideControls(isActivePlaying, 2500);
+                }}
+                className={`absolute bottom-3 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 items-center gap-3 rounded-2xl border border-white/15 bg-[#1A1815]/80 px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-all duration-300 ${
+                  isFullscreen ? "flex" : "hidden lg:flex"
+                } ${
+                  showOverlayBar
+                    ? "translate-y-0 opacity-100"
+                    : "pointer-events-none translate-y-2 opacity-0"
+                } ${stageMode === "screen" ? "!w-auto" : ""}`}
+              >
+                {stageMode !== "screen" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleTogglePlay}
+                      title={isActivePlaying ? "Pause" : "Play"}
+                      aria-label={isActivePlaying ? "Pause" : "Play"}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition hover:bg-white/20"
+                    >
+                      {isActivePlaying ? (
+                        <Pause className="h-4 w-4 fill-current" />
+                      ) : (
+                        <Play className="h-4 w-4 translate-x-0.5 fill-current" />
+                      )}
+                    </button>
+
+                    {isHost && (
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleSkip(-10)}
+                          title="Skip back 10s (ArrowLeft)"
+                          aria-label="Skip back 10 seconds"
+                          className="flex h-7 items-center gap-0.5 rounded-full bg-white/10 px-2 text-[10px] font-semibold text-zinc-100 transition hover:bg-white/20"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>10</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSkip(10)}
+                          title="Skip forward 10s (ArrowRight)"
+                          aria-label="Skip forward 10 seconds"
+                          className="flex h-7 items-center gap-0.5 rounded-full bg-white/10 px-2 text-[10px] font-semibold text-zinc-100 transition hover:bg-white/20"
+                        >
+                          <RotateCw className="h-3 w-3" />
+                          <span>10</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Stacked Seekbar + Timestamp */}
+                    {(() => {
+                      const activeTime =
+                        stageMode === "file" ? fileTime : linkTime;
+                      const pct =
+                        activeTime.duration > 0
+                          ? Math.min(
+                              100,
+                              Math.max(
+                                0,
+                                (activeTime.current / activeTime.duration) * 100
+                              )
+                            )
+                          : 0;
+                      return (
+                        <div className="flex min-w-0 flex-1 flex-col justify-center gap-1">
+                          <input
+                            type="range"
+                            min={0}
+                            max={activeTime.duration || 0}
+                            step={0.5}
+                            value={Math.min(
+                              activeTime.current,
+                              activeTime.duration || 0
+                            )}
+                            disabled={!activeTime.duration}
+                            onChange={(e) => {
+                              handleSeek(Number(e.target.value));
+                              if (isFullscreen) {
+                                scheduleHideControls(isActivePlaying, 3000);
+                              }
+                            }}
+                            style={{
+                              background: `linear-gradient(to right, #f59e0b ${pct}%, #3f3f46 ${pct}%)`,
+                            }}
+                            aria-label="Seek video"
+                            className="huss-seekbar w-full cursor-pointer disabled:cursor-default disabled:opacity-40"
+                          />
+                          <span className="font-mono text-[10px] leading-none tabular-nums text-zinc-300">
+                            {formatDuration(activeTime.current)} /{" "}
+                            {formatDuration(activeTime.duration)}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    title={muted || volume === 0 ? "Unmute" : "Mute"}
+                    aria-label={muted || volume === 0 ? "Unmute" : "Mute"}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/10"
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="h-4 w-4 text-zinc-400" />
+                    ) : (
+                      <Volume2 className="h-4 w-4 text-white" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={muted ? 0 : Math.round(volume * 100)}
+                    onChange={(e) => {
+                      handleVolumeChange(Number(e.target.value) / 100);
+                      if (isFullscreen) {
+                        scheduleHideControls(isActivePlaying, 3000);
+                      }
+                    }}
+                    aria-label="Volume"
+                    className="hidden h-1 w-16 cursor-pointer accent-white sm:block"
+                  />
+                </div>
+
+                <div className="h-4 w-px shrink-0 bg-white/15" />
+
+                <button
+                  type="button"
+                  onClick={() => void handleToggleFullscreen()}
+                  title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                  aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/10"
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="h-4 w-4 text-amber-400" />
+                  ) : (
+                    <Maximize2 className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            )}
+            </div>
+          </div>
+
+          {/* Mobile Docked Video Controls (directly below video, above MediaControlBar) */}
+          {!(stageMode === "link" && isLinkYouTube) && (
+            <div className="flex w-full shrink-0 items-center gap-2 border-y border-white/[0.06] bg-[#141418] px-3 py-2.5 lg:hidden">
+              {stageMode !== "screen" ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleTogglePlay}
+                    title={isActivePlaying ? "Pause" : "Play"}
+                    aria-label={isActivePlaying ? "Pause" : "Play"}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-100 transition hover:bg-white/20"
+                  >
+                    {isActivePlaying ? (
+                      <Pause className="h-4 w-4 fill-current" />
+                    ) : (
+                      <Play className="h-4 w-4 translate-x-0.5 fill-current" />
+                    )}
+                  </button>
+
+                  {isHost && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSkip(-10)}
+                        title="Skip back 10s"
+                        aria-label="Skip back 10 seconds"
+                        className="flex h-7 items-center gap-0.5 rounded-full bg-white/10 px-1.5 text-[10px] font-semibold text-zinc-200 transition hover:bg-white/20"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>10</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSkip(10)}
+                        title="Skip forward 10s"
+                        aria-label="Skip forward 10 seconds"
+                        className="flex h-7 items-center gap-0.5 rounded-full bg-white/10 px-1.5 text-[10px] font-semibold text-zinc-200 transition hover:bg-white/20"
+                      >
+                        <RotateCw className="h-3 w-3" />
+                        <span>10</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {(() => {
+                    const activeTime =
+                      stageMode === "file" ? fileTime : linkTime;
+                    const pct =
+                      activeTime.duration > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              0,
+                              (activeTime.current / activeTime.duration) * 100
+                            )
+                          )
+                        : 0;
+                    return (
+                      <div className="flex min-w-0 flex-1 flex-col justify-center gap-1">
+                        <input
+                          type="range"
+                          min={0}
+                          max={activeTime.duration || 0}
+                          step={0.5}
+                          value={Math.min(
+                            activeTime.current,
+                            activeTime.duration || 0
+                          )}
+                          disabled={!activeTime.duration}
+                          onChange={(e) => handleSeek(Number(e.target.value))}
+                          style={{
+                            background: `linear-gradient(to right, #f59e0b ${pct}%, #3f3f46 ${pct}%)`,
+                          }}
+                          aria-label="Seek video"
+                          className="huss-seekbar w-full cursor-pointer disabled:cursor-default disabled:opacity-40"
+                        />
+                        <span className="font-mono text-[10px] leading-none tabular-nums text-zinc-300">
+                          {formatDuration(activeTime.current)} /{" "}
+                          {formatDuration(activeTime.duration)}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </>
+              ) : (
+                <span className="flex-1 text-[11px] font-medium text-zinc-400">
+                  Live Screen Stream
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                title={muted || volume === 0 ? "Unmute" : "Mute"}
+                aria-label={muted || volume === 0 ? "Unmute" : "Mute"}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/10"
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX className="h-4 w-4 text-zinc-400" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-white" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/10"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-4 w-4 text-amber-400" />
+                ) : (
+                  <Maximize2 className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+          )}
+
+          {/* Bottom Media Control Bar */}
+          <div className="shrink-0 bg-[#0B0A09] lg:mt-3 lg:rounded-2xl lg:border lg:border-white/[0.08] lg:bg-[#121317] lg:px-4 lg:py-2">
+            {hasLiveKit ? (
+              <MediaControlBar
+                onLeave={onLeave}
+                isTheaterMode={isTheaterMode}
+                onToggleTheaterMode={() => setIsTheaterMode((prev) => !prev)}
+              />
+            ) : (
+              <div className="flex items-center justify-between px-3 py-2 text-xs text-zinc-500 lg:px-0 lg:py-0.5">
+                <span className="truncate">
+                  Voice, webcam &amp; screen share require LiveKit credentials.
+                </span>
+                <button
+                  type="button"
+                  onClick={onLeave}
+                  className="shrink-0 rounded-xl border border-white/10 bg-[#1A1B21] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                >
+                  Leave Room
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Sidebar (Modular Obsidian Cards on Desktop + Docked Sheet on Mobile) */}
+        <aside
+          className={`flex min-h-0 flex-1 flex-col rounded-t-2xl border-t border-white/[0.08] bg-[#121216] lg:flex-none lg:gap-3 lg:rounded-none lg:border-t-0 lg:bg-transparent ${
+            isTheaterMode
+              ? "lg:hidden"
+              : "lg:w-1/4 lg:min-w-[300px]"
+          }`}
+        >
+          {/* Mobile Sheet Grabber Bar */}
+          <div className="mx-auto mb-1 mt-2 h-1 w-10 shrink-0 rounded-full bg-white/15 lg:hidden" />
+
+          {/* Mobile Underline Tab Bar (< lg) */}
+          <div className="flex shrink-0 border-b border-white/[0.08] px-3 lg:hidden">
+            <button
+              type="button"
+              onClick={() => setMobileTab("chat")}
+              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2 text-xs transition ${
+                mobileTab === "chat"
+                  ? "border-amber-500 font-semibold text-white"
+                  : "border-transparent font-medium text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5 text-amber-500" />
+              Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileTab("participants")}
+              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2 text-xs transition ${
+                mobileTab === "participants"
+                  ? "border-amber-500 font-semibold text-white"
+                  : "border-transparent font-medium text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Users className="h-3.5 w-3.5 text-amber-500" />
+              Participants ({onlineCount})
+            </button>
+          </div>
+
+          {/* Participants Modular Card (compact, max-h ~38% on desktop) */}
+          <div
+            className={`${
+              mobileTab === "participants"
+                ? "flex flex-1 min-h-0 flex-col"
+                : "hidden"
+            } shrink-0 overflow-hidden lg:flex lg:max-h-[38%] lg:flex-col lg:rounded-2xl lg:border lg:border-white/[0.08] lg:bg-[#121317]`}
+          >
+            <div className="hidden shrink-0 items-center justify-between border-b border-white/[0.08] px-3.5 py-2.5 lg:flex">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Participants ({onlineCount})
+              </span>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {hasLiveKit ? (
+                <WebcamGrid
+                  onEditOwnProfile={() => setShowProfileModal(true)}
+                />
+              ) : (
+                <div className="grid grid-cols-3 gap-2.5 p-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileModal(true)}
+                    className="group relative flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.06] bg-[#1B1C22] p-2.5 transition hover:border-amber-500/40"
+                  >
+                    <div className="relative">
+                      <UserAvatar
+                        name={username}
+                        avatar={profile.avatar}
+                        size="md"
+                        className="ring-2 ring-amber-500/80"
+                      />
+                      <span className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border border-white/15 bg-[#121317] text-amber-400 shadow">
+                        <Pencil className="h-2.5 w-2.5" />
+                      </span>
+                    </div>
+                    <span className="max-w-full truncate text-[11px] font-medium text-zinc-300">
+                      {username}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Room Chat Modular Card */}
+          <div
+            className={`${
+              mobileTab === "chat" ? "flex flex-1 min-h-0" : "hidden"
+            } flex-col lg:flex lg:min-h-0 lg:flex-1`}
+          >
+            <RoomChat
+              roomId={roomId}
+              username={username}
+              avatar={profile.avatar}
+              onOnlineCountChange={onOnlineCountChange}
+            />
+          </div>
+        </aside>
+      </div>
+
+      {showProfileModal && (
+        <ProfileModal
+          initialProfile={profile}
+          onClose={() => setShowProfileModal(false)}
+          onSave={handleProfileSave}
+        />
+      )}
+    </div>
+  );
+}
+
+function RoomPageInner() {
+  const params = useParams<{ id: string }>();
+  const searchParams = useSearchParams();
+  const router = useRouter();
+
+  const roomId = (params?.id ?? "").toUpperCase();
+  const isHost = searchParams.get("host") === "1";
+
+  const [mounted, setMounted] = useState(false);
+  const [profile, setProfile] = useState<UserProfile>({
+    displayName: "",
+    avatar: "preset:cinema-cat",
+  });
+  const [nameDraft, setNameDraft] = useState("");
+  const displayName = profile.displayName.trim() || null;
+  const needsNameModal = mounted && !displayName;
+
+  const [token, setToken] = useState<string | null>(null);
+  const [liveKitError, setLiveKitError] = useState<string | null>(null);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [onlineCount, setOnlineCount] = useState(1);
+
+  const livekitUrl = process.env.NEXT_PUBLIC_LIVEKIT_URL;
+  const tokenFetchedForRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      const stored = loadStoredProfile();
+      setProfile(stored);
+      setMounted(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!displayName || !roomId) return;
+    if (tokenFetchedForRef.current === roomId) return;
+    tokenFetchedForRef.current = roomId;
+
+    let cancelled = false;
+    const fetchToken = async () => {
+      setIsConnecting(true);
+      setLiveKitError(null);
+      try {
+        const res = await fetch(
+          `/api/livekit?room=${encodeURIComponent(
+            roomId
+          )}&username=${encodeURIComponent(
+            displayName
+          )}&avatar=${encodeURIComponent(profile.avatar)}`
+        );
+        const data = (await res.json()) as { token?: string; error?: string };
+
+        if (cancelled) return;
+
+        if (!res.ok || !data.token) {
+          setLiveKitError(
+            data.error ?? "Unable to connect to LiveKit media server."
+          );
+          setToken(null);
+        } else {
+          setToken(data.token);
+        }
+      } catch {
+        if (!cancelled) {
+          setLiveKitError("Failed to reach /api/livekit token endpoint.");
+        }
+      } finally {
+        if (!cancelled) {
+          setIsConnecting(false);
+        }
+      }
+    };
+
+    void fetchToken();
+    return () => {
+      cancelled = true;
+    };
+  }, [displayName, profile.avatar, roomId]);
+
+  const handleSaveName = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = nameDraft.trim().slice(0, 20);
+    if (!trimmed) return;
+    const next: UserProfile = {
+      displayName: trimmed,
+      avatar: profile.avatar || "preset:cinema-cat",
+    };
+    saveStoredProfile(next);
+    setProfile(next);
+  };
+
+  const handleUpdateProfile = useCallback((next: UserProfile) => {
+    saveStoredProfile(next);
+    setProfile(next);
+  }, []);
+
+  const handleLeave = useCallback(() => {
+    router.push("/");
+  }, [router]);
+
+  if (!mounted) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#070709] text-xs text-zinc-400">
+        Loading theater...
+      </div>
+    );
+  }
+
+  // Guest Display Name Prompt Modal
+  if (needsNameModal || !displayName) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 text-zinc-100">
+        <div className="w-full max-w-sm rounded-3xl border border-white/[0.08] bg-[#121317] p-6 shadow-[0_0_80px_-20px_rgba(245,158,11,0.2)]">
+          <div className="mb-4">
+            <span className="inline-flex items-center gap-2 font-heading text-2xl font-extrabold tracking-tight text-white">
+              <span className="h-2 w-2 rounded-full bg-amber-500 shadow-[0_0_8px_#f59e0b]" />
+              <span>
+                huss<span className="text-amber-500">.</span>
+              </span>
+            </span>
+            <h1 className="mt-2 font-heading text-lg font-semibold text-white">
+              Join Room{" "}
+              <span className="font-mono text-amber-400">{roomId}</span>
+            </h1>
+            <p className="mt-1 text-xs text-zinc-400">
+              Choose a display name so friends know who you are.
+            </p>
+          </div>
+
+          <form onSubmit={handleSaveName} className="space-y-4">
+            <input
+              type="text"
+              autoFocus
+              maxLength={32}
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              placeholder="Your display name"
+              className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
+            />
+            <button
+              type="submit"
+              disabled={!nameDraft.trim()}
+              className="w-full rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Enter Theater
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (isConnecting && !token && !liveKitError) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#09090B] text-zinc-300">
+        <div className="h-7 w-7 animate-spin rounded-full border-2 border-zinc-800 border-t-amber-500" />
+        <p className="mt-3 text-xs text-zinc-400">
+          Joining room <span className="font-mono text-zinc-200">{roomId}</span>
+          ...
+        </p>
+      </div>
+    );
+  }
+
+  const hasValidLiveKit = Boolean(
+    token &&
+      livekitUrl &&
+      !livekitUrl.includes("your-project.livekit.cloud")
+  );
+
+  if (hasValidLiveKit && token && livekitUrl) {
+    return (
+      <LiveKitRoom
+        serverUrl={livekitUrl}
+        token={token}
+        connect={true}
+        audio={false}
+        video={false}
+        data-lk-theme="default"
+        onDisconnected={handleLeave}
+        onError={(err) => {
+          const msg = err.message.toLowerCase();
+          if (
+            msg.includes("requested device not found") ||
+            msg.includes("notfounderror")
+          ) {
+            return;
+          }
+          setLiveKitError(err.message);
+        }}
+        onMediaDeviceFailure={(failure) => {
+          // Automatically hide if user simply has no mic/camera attached
+          if (failure === MediaDeviceFailure.NotFound) {
+            return;
+          }
+          setLiveKitError(
+            `Media device error (${failure ?? "permission"}). Check browser permissions if you want to use mic or camera.`
+          );
+        }}
+        options={{
+          videoCaptureDefaults: {
+            resolution: VideoPresets.h720.resolution,
+          },
+          publishDefaults: {
+            screenShareEncoding: {
+              maxBitrate: 3_500_000,
+              maxFramerate: 60,
+            },
+            videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
+          },
+        }}
+        className="h-dvh w-full"
+      >
+        <TheaterContent
+          roomId={roomId}
+          profile={profile}
+          onUpdateProfile={handleUpdateProfile}
+          isHost={isHost}
+          hasLiveKit={true}
+          liveKitError={liveKitError}
+          onDismissLiveKitError={() => setLiveKitError(null)}
+          onlineCount={onlineCount}
+          onOnlineCountChange={setOnlineCount}
+          onLeave={handleLeave}
+        />
+      </LiveKitRoom>
+    );
+  }
+
+  return (
+    <div data-lk-theme="default" className="h-dvh w-full">
+      <TheaterContent
+        roomId={roomId}
+        profile={profile}
+        onUpdateProfile={handleUpdateProfile}
+        isHost={isHost}
+        hasLiveKit={false}
+        liveKitError={
+          liveKitError ??
+          "LiveKit URL is not configured in .env.local. Link Sync & Chat remain active."
+        }
+        onDismissLiveKitError={() => setLiveKitError(null)}
+        onlineCount={onlineCount}
+        onOnlineCountChange={setOnlineCount}
+        onLeave={handleLeave}
+      />
+    </div>
+  );
+}
+
+export default function RoomPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-[#070709] text-xs text-zinc-400">
+          Loading theater...
+        </div>
+      }
+    >
+      <RoomPageInner />
+    </Suspense>
+  );
+}
