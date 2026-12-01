@@ -356,24 +356,38 @@ function LocalFileStreamWatcher({
   onLocalFileStreamActiveChange: (active: boolean) => void;
 }) {
   const room = useRoomContext();
+  const lastHandledSidRef = useRef<string | null>(null);
+  const onActiveChangeRef = useRef(onLocalFileStreamActiveChange);
+  useEffect(() => {
+    onActiveChangeRef.current = onLocalFileStreamActiveChange;
+  }, [onLocalFileStreamActiveChange]);
+
   const unknownTracks = useTracks(
     [{ source: Track.Source.Unknown, withPlaceholder: false }],
     { onlySubscribed: false }
   );
 
+  const remoteLocalVideo = unknownTracks.find(
+    (t) =>
+      isTrackReference(t) &&
+      t.participant.identity !== room.localParticipant.identity &&
+      t.publication.trackName === "local-file-video"
+  );
+
+  const trackSid =
+    remoteLocalVideo && isTrackReference(remoteLocalVideo)
+      ? remoteLocalVideo.publication.trackSid ?? null
+      : null;
+
   useEffect(() => {
-    const hasRemoteLocalFile = unknownTracks.some(
-      (t) =>
-        isTrackReference(t) &&
-        t.participant.identity !== room.localParticipant.identity &&
-        t.publication.trackName === "local-file-video"
-    );
-    onLocalFileStreamActiveChange(hasRemoteLocalFile);
-  }, [
-    unknownTracks,
-    room.localParticipant.identity,
-    onLocalFileStreamActiveChange,
-  ]);
+    if (trackSid && trackSid !== lastHandledSidRef.current) {
+      lastHandledSidRef.current = trackSid;
+      onActiveChangeRef.current(true);
+    } else if (!trackSid && lastHandledSidRef.current !== null) {
+      lastHandledSidRef.current = null;
+      onActiveChangeRef.current(false);
+    }
+  }, [trackSid]);
 
   return null;
 }
@@ -2066,6 +2080,8 @@ function RoomPageInner() {
           );
         }}
         options={{
+          adaptiveStream: true,
+          dynacast: true,
           videoCaptureDefaults: {
             resolution: VideoPresets.h720.resolution,
           },

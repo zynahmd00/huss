@@ -186,6 +186,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const mutedRef = useRef(false);
     const lastProgressSentRef = useRef(0);
     const guestTimeRef = useRef({ current: 0, duration: 0 });
+    const onTimeUpdateRef = useRef(onTimeUpdate);
+    useEffect(() => {
+      onTimeUpdateRef.current = onTimeUpdate;
+    }, [onTimeUpdate]);
 
     // Subscribe to remote LiveKit local-file-video & local-file-audio tracks
     const unknownTracks = useTracks(
@@ -207,39 +211,63 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         t.publication.trackName === LOCAL_FILE_AUDIO_NAME
     );
 
-    const isReceivingStream = Boolean(!objectUrl && remoteVideoTrackRef);
+    const remoteVideoSid =
+      remoteVideoTrackRef && isTrackReference(remoteVideoTrackRef)
+        ? remoteVideoTrackRef.publication.trackSid ?? null
+        : null;
+
+    const remoteAudioSid =
+      remoteAudioTrackRef && isTrackReference(remoteAudioTrackRef)
+        ? remoteAudioTrackRef.publication.trackSid ?? null
+        : null;
+
+    const remoteVideoTrackObjRef = useRef(remoteVideoTrackRef);
+    useEffect(() => {
+      remoteVideoTrackObjRef.current = remoteVideoTrackRef;
+    }, [remoteVideoTrackRef]);
+
+    const remoteAudioTrackObjRef = useRef(remoteAudioTrackRef);
+    useEffect(() => {
+      remoteAudioTrackObjRef.current = remoteAudioTrackRef;
+    }, [remoteAudioTrackRef]);
+
+    const isReceivingStream = Boolean(!objectUrl && remoteVideoSid);
 
     useEffect(() => {
       playingRef.current = playing;
       onPlayingChange?.(playing);
     }, [playing, onPlayingChange]);
 
-    // Sync guest volume & mute to remote local-file-audio track
+    // Sync guest volume & mute to remote local-file-audio track (keyed strictly on primitive SID)
     useEffect(() => {
+      const audioRef = remoteAudioTrackObjRef.current;
       if (
-        remoteAudioTrackRef &&
-        isTrackReference(remoteAudioTrackRef) &&
-        remoteAudioTrackRef.publication.track instanceof RemoteAudioTrack
+        remoteAudioSid &&
+        audioRef &&
+        isTrackReference(audioRef) &&
+        audioRef.publication.track instanceof RemoteAudioTrack
       ) {
-        remoteAudioTrackRef.publication.track.setVolume(
+        audioRef.publication.track.setVolume(
           mutedRef.current ? 0 : volumeRef.current
         );
       }
-    }, [remoteAudioTrackRef]);
+    }, [remoteAudioSid]);
 
-    // Attach remote local-file-video track to guest <video> element
+    // Attach remote local-file-video track strictly when primitive remoteVideoSid changes
     useEffect(() => {
       const videoEl = guestVideoRef.current;
+      const trackRef = remoteVideoTrackObjRef.current;
       if (
         !isReceivingStream ||
+        !remoteVideoSid ||
         !videoEl ||
-        !remoteVideoTrackRef ||
-        !isTrackReference(remoteVideoTrackRef)
+        !trackRef ||
+        !isTrackReference(trackRef)
       ) {
         return;
       }
 
-      const track = remoteVideoTrackRef.publication.track;
+      const track = trackRef.publication.track;
       if (!track) return;
 
       track.attach(videoEl);
@@ -259,8 +287,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
       return () => {
         track.detach(videoEl);
+        videoEl.srcObject = null;
       };
-    }, [isReceivingStream, remoteVideoTrackRef, room]);
+    }, [isReceivingStream, remoteVideoSid, room]);
 
     // Smoothly interpolate guest progress bar while host stream is playing
     useEffect(() => {
@@ -271,10 +300,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           guestTimeRef.current.current + 0.5
         );
         guestTimeRef.current.current = next;
-        onTimeUpdate?.(next, guestTimeRef.current.duration);
+        onTimeUpdateRef.current?.(next, guestTimeRef.current.duration);
       }, 500);
       return () => clearInterval(interval);
-    }, [isReceivingStream, playing, onTimeUpdate]);
+    }, [isReceivingStream, playing]);
 
     // Stop and unpublish any local-file LiveKit tracks
     const stopBroadcast = useCallback(async () => {
@@ -355,9 +384,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         const videoPub = await room.localParticipant.publishTrack(videoTrack, {
           name: LOCAL_FILE_VIDEO_NAME,
           source: Track.Source.Unknown,
-          simulcast: false,
+          simulcast: true,
           videoEncoding: {
-            maxBitrate: 3_500_000,
+            maxBitrate: 2_000_000,
             maxFramerate: 30,
           },
         });
@@ -426,12 +455,13 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (videoRef.current) {
             videoRef.current.volume = clamped;
           }
+          const audioRef = remoteAudioTrackObjRef.current;
           if (
-            remoteAudioTrackRef &&
-            isTrackReference(remoteAudioTrackRef) &&
-            remoteAudioTrackRef.publication.track instanceof RemoteAudioTrack
+            audioRef &&
+            isTrackReference(audioRef) &&
+            audioRef.publication.track instanceof RemoteAudioTrack
           ) {
-            remoteAudioTrackRef.publication.track.setVolume(
+            audioRef.publication.track.setVolume(
               mutedRef.current ? 0 : clamped
             );
           }
@@ -441,18 +471,19 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (videoRef.current) {
             videoRef.current.muted = muted;
           }
+          const audioRef = remoteAudioTrackObjRef.current;
           if (
-            remoteAudioTrackRef &&
-            isTrackReference(remoteAudioTrackRef) &&
-            remoteAudioTrackRef.publication.track instanceof RemoteAudioTrack
+            audioRef &&
+            isTrackReference(audioRef) &&
+            audioRef.publication.track instanceof RemoteAudioTrack
           ) {
-            remoteAudioTrackRef.publication.track.setVolume(
+            audioRef.publication.track.setVolume(
               muted ? 0 : volumeRef.current
             );
           }
         },
       }),
-      [remoteAudioTrackRef]
+      []
     );
 
     // Revoke object URL on change or unmount
@@ -527,7 +558,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               duration: data.duration || guestTimeRef.current.duration,
             };
             setPlaying(data.playing);
-            onTimeUpdate?.(
+            onTimeUpdateRef.current?.(
               guestTimeRef.current.current,
               guestTimeRef.current.duration
             );
@@ -602,7 +633,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         channelRef.current = null;
         void supabase.removeChannel(channel);
       };
-    }, [roomId, clientId, releaseRemoteGuard, onTimeUpdate]);
+    }, [roomId, clientId, releaseRemoteGuard]);
 
     const repairAudioWithFFmpeg = useCallback(async () => {
       const file = selectedFileRef.current;
