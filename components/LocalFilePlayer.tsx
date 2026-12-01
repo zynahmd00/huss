@@ -63,9 +63,16 @@ interface LocalFilePlayerProps {
 
 interface WebKitVideoElement extends HTMLVideoElement {
   webkitAudioDecodedByteCount?: number;
-  captureStream?: () => MediaStream;
-  mozCaptureStream?: () => MediaStream;
 }
+
+interface VideoAudioPipeline {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  dest: MediaStreamAudioDestinationNode;
+}
+
+// Keep at most one MediaElementAudioSourceNode per <video> DOM element
+const videoAudioMap = new WeakMap<HTMLVideoElement, VideoAudioPipeline>();
 
 interface FFmpegInstance {
   on: (
@@ -151,10 +158,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const isRemoteRef = useRef(false);
 
     const publishedPubsRef = useRef<LocalTrackPublication[]>([]);
-    const capturedStreamRef = useRef<MediaStream | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const canvasVideoTrackRef = useRef<MediaStreamTrack | null>(null);
+    const drawLoopActiveRef = useRef(false);
+    const drawTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const drawVfcIdRef = useRef<number | null>(null);
     const isPublishingRef = useRef(false);
-    const publishedObjectUrlRef = useRef<string | null>(null);
-    const publishTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [clientId] = useState<string>(() =>
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -351,12 +360,25 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       return () => clearInterval(interval);
     }, [isReceivingStream, playing]);
 
-    // Stop and unpublish any local-file LiveKit tracks (stopOnUnpublish = false)
-    const stopBroadcast = useCallback(async () => {
-      if (publishTimerRef.current) {
-        clearTimeout(publishTimerRef.current);
-        publishTimerRef.current = null;
+    const stopDrawLoop = useCallback(() => {
+      drawLoopActiveRef.current = false;
+      if (drawTimerRef.current) {
+        clearInterval(drawTimerRef.current);
+        drawTimerRef.current = null;
       }
+      if (drawVfcIdRef.current !== null && videoRef.current?.cancelVideoFrameCallback) {
+        try {
+          videoRef.current.cancelVideoFrameCallback(drawVfcIdRef.current);
+        } catch {
+          // Ignore cancel errors
+        }
+        drawVfcIdRef.current = null;
+      }
+    }, []);
+
+    // Stop draw loop, unpublish LiveKit tracks, stop canvas video track, release canvas
+    const stopBroadcast = useCallback(async () => {
+      stopDrawLoop();
 
       const localParticipant = room?.localParticipant;
 
@@ -388,12 +410,25 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         }
       }
 
-      capturedStreamRef.current = null;
-      publishedObjectUrlRef.current = null;
-      setIsBroadcasting(false);
-    }, [room]);
+      if (canvasVideoTrackRef.current) {
+        try {
+          canvasVideoTrackRef.current.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+        canvasVideoTrackRef.current = null;
+      }
 
-    // Capture host <video> MediaStream and publish once per objectUrl (simulcast: false)
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+        canvasRef.current = null;
+      }
+
+      setIsBroadcasting(false);
+    }, [room, stopDrawLoop]);
+
+    // Crash-safe 720p <canvas> + Web Audio API + VP8 broadcast (triggered by user click)
     const startBroadcast = useCallback(async () => {
       if (
         !room ||
@@ -401,51 +436,107 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         !videoRef.current ||
         !objectUrl ||
         !isActiveMode ||
-        isPublishingRef.current ||
-        publishedObjectUrlRef.current === objectUrl
+        isPublishingRef.current
       ) {
         return;
       }
 
       const videoEl = videoRef.current;
-      if (
-        videoEl.readyState < 2 ||
-        videoEl.videoWidth <= 0 ||
-        videoEl.videoHeight <= 0
-      ) {
-        return;
-      }
-
-      const getStream = videoEl.captureStream ?? videoEl.mozCaptureStream;
-      if (typeof getStream !== "function") {
+      if (videoEl.readyState < 1) {
+        setCodecError("Wait for the video to finish loading before streaming.");
         return;
       }
 
       isPublishingRef.current = true;
+      setCodecError(null);
+
       try {
         await stopBroadcast();
 
-        const stream = getStream.call(videoEl);
-        capturedStreamRef.current = stream;
+        // 1. Scale offscreen <canvas> to fit 1280x720 with even dimensions
+        const srcW = videoEl.videoWidth || 1280;
+        const srcH = videoEl.videoHeight || 720;
+        const scale = Math.min(1, 1280 / srcW, 720 / srcH);
+        const targetW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
+        const targetH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
 
-        const videoTrack = stream
-          .getVideoTracks()
-          .find((t) => t.readyState === "live");
-        const audioTracks = stream.getAudioTracks();
-        const audioTrack =
-          audioTracks.length > 0
-            ? audioTracks.find((t) => t.readyState === "live")
-            : undefined;
+        const canvas = document.createElement("canvas");
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx2d = canvas.getContext("2d");
+        if (!ctx2d) {
+          throw new Error("2D canvas context unavailable");
+        }
+        canvasRef.current = canvas;
 
-        if (!videoTrack) {
-          return;
+        // Draw initial frame if ready
+        if (videoEl.readyState >= 2) {
+          ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
         }
 
+        // Start ~24fps draw loop
+        drawLoopActiveRef.current = true;
+        if (typeof videoEl.requestVideoFrameCallback === "function") {
+          let lastDraw = 0;
+          const step = () => {
+            if (!drawLoopActiveRef.current) return;
+            const now = performance.now();
+            if (
+              now - lastDraw >= 40 &&
+              !videoEl.paused &&
+              videoEl.readyState >= 2
+            ) {
+              ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+              lastDraw = now;
+            }
+            drawVfcIdRef.current =
+              videoEl.requestVideoFrameCallback?.(step) ?? null;
+          };
+          drawVfcIdRef.current = videoEl.requestVideoFrameCallback(step);
+        } else {
+          drawTimerRef.current = setInterval(() => {
+            if (
+              drawLoopActiveRef.current &&
+              !videoEl.paused &&
+              videoEl.readyState >= 2
+            ) {
+              ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+            }
+          }, 1000 / 24);
+        }
+
+        const canvasStream = canvas.captureStream(24);
+        const videoTrack = canvasStream.getVideoTracks()[0];
+        if (!videoTrack) {
+          throw new Error("Failed to capture video track from canvas");
+        }
+        canvasVideoTrackRef.current = videoTrack;
+
+        // 2. Web Audio API capture (at most once per <video> element via WeakMap)
+        let pipeline = videoAudioMap.get(videoEl);
+        if (!pipeline) {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext })
+              .webkitAudioContext;
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaElementSource(videoEl);
+          const dest = ctx.createMediaStreamDestination();
+          source.connect(ctx.destination);
+          source.connect(dest);
+          pipeline = { ctx, source, dest };
+          videoAudioMap.set(videoEl, pipeline);
+        }
+        await pipeline.ctx.resume();
+        const audioTrack = pipeline.dest.stream.getAudioTracks()[0];
+
+        // 3. Publish to LiveKit with software-safe VP8
         const pubs: LocalTrackPublication[] = [];
         const videoPub = await room.localParticipant.publishTrack(videoTrack, {
           name: LOCAL_FILE_VIDEO_NAME,
           source: Track.Source.Unknown,
           simulcast: false,
+          videoCodec: "vp8",
           videoEncoding: {
             maxBitrate: 1_500_000,
             maxFramerate: 24,
@@ -467,10 +558,15 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         }
 
         publishedPubsRef.current = pubs;
-        publishedObjectUrlRef.current = objectUrl;
         setIsBroadcasting(true);
       } catch (err) {
         console.warn("Failed to broadcast local file stream:", err);
+        await stopBroadcast();
+        setCodecError(
+          err instanceof Error
+            ? `Stream failed: ${err.message}`
+            : "Could not start room stream."
+        );
       } finally {
         isPublishingRef.current = false;
       }
@@ -831,23 +927,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       broadcastEvent("play", { playing: true });
     };
 
-    const handlePlaying = () => {
-      if (
-        !objectUrl ||
-        isPublishingRef.current ||
-        publishedObjectUrlRef.current === objectUrl
-      ) {
-        return;
-      }
-      if (publishTimerRef.current) {
-        clearTimeout(publishTimerRef.current);
-      }
-      publishTimerRef.current = setTimeout(() => {
-        publishTimerRef.current = null;
-        void startBroadcast();
-      }, 300);
-    };
-
     const handlePause = () => {
       if (isRemoteRef.current) return;
       setPlaying(false);
@@ -949,6 +1028,38 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
               {objectUrl && (
                 <>
+                  {isHost && room && room.state === ConnectionState.Connected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isBroadcasting) {
+                          void stopBroadcast();
+                        } else {
+                          void startBroadcast();
+                        }
+                      }}
+                      title={
+                        isBroadcasting
+                          ? "Stop streaming to room"
+                          : "Stream local video to everyone in the room"
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
+                        isBroadcasting
+                          ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                          : "bg-amber-500 text-[#09090B] hover:bg-amber-400"
+                      }`}
+                    >
+                      <Radio
+                        className={`h-3.5 w-3.5 ${
+                          isBroadcasting ? "animate-pulse text-emerald-400" : ""
+                        }`}
+                      />
+                      <span>
+                        {isBroadcasting ? "Streaming • Stop" : "Stream to Room"}
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => void repairAudioWithFFmpeg()}
@@ -1109,7 +1220,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 }
               }}
               onPlay={handlePlay}
-              onPlaying={handlePlaying}
               onPause={handlePause}
               onSeeked={handleSeeked}
               onError={() =>
