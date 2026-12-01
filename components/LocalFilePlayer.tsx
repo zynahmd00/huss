@@ -10,6 +10,17 @@ import {
 } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
+  isTrackReference,
+  useMaybeRoomContext,
+  useTracks,
+} from "@livekit/components-react";
+import {
+  ConnectionState,
+  LocalTrackPublication,
+  RemoteAudioTrack,
+  Track,
+} from "livekit-client";
+import {
   getSupabaseClient,
   isPublishableKey,
   isSupabaseConfigured,
@@ -21,6 +32,7 @@ import {
   FileVideo,
   Info,
   Loader2,
+  Radio,
   RefreshCw,
   Trash2,
   Upload,
@@ -29,12 +41,13 @@ import {
   WifiOff,
 } from "lucide-react";
 
-type FileSyncAction = "play" | "pause" | "seek" | "sync_state";
+type FileSyncAction = "play" | "pause" | "seek" | "progress" | "sync_state";
 
 interface FileSyncPayload {
   action: FileSyncAction;
   playing: boolean;
   currentTime: number;
+  duration: number;
   sentAt: number;
   senderId: string;
 }
@@ -42,6 +55,8 @@ interface FileSyncPayload {
 interface LocalFilePlayerProps {
   roomId: string;
   username: string;
+  isHost?: boolean;
+  isActiveMode?: boolean;
   isFullscreen?: boolean;
   onPlayingChange?: (playing: boolean) => void;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
@@ -49,6 +64,8 @@ interface LocalFilePlayerProps {
 
 interface WebKitVideoElement extends HTMLVideoElement {
   webkitAudioDecodedByteCount?: number;
+  captureStream?: () => MediaStream;
+  mozCaptureStream?: () => MediaStream;
 }
 
 interface FFmpegInstance {
@@ -111,16 +128,32 @@ function loadFFmpegRuntime(): Promise<FFmpegWASMGlobal> {
 
 const DRIFT_THRESHOLD_SECONDS = 1.5;
 const TWO_GB_BYTES = 2 * 1024 * 1024 * 1024;
+const LOCAL_FILE_VIDEO_NAME = "local-file-video";
+const LOCAL_FILE_AUDIO_NAME = "local-file-audio";
 
 const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
   function LocalFilePlayer(
-    { roomId, username, isFullscreen = false, onPlayingChange, onTimeUpdate },
+    {
+      roomId,
+      username,
+      isHost = false,
+      isActiveMode = true,
+      isFullscreen = false,
+      onPlayingChange,
+      onTimeUpdate,
+    },
     ref
   ) {
-    const videoRef = useRef<HTMLVideoElement | null>(null);
+    const room = useMaybeRoomContext();
+    const videoRef = useRef<WebKitVideoElement | null>(null);
+    const guestVideoRef = useRef<HTMLVideoElement | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const channelRef = useRef<RealtimeChannel | null>(null);
     const isRemoteRef = useRef(false);
+
+    const publishedPubsRef = useRef<LocalTrackPublication[]>([]);
+    const capturedStreamRef = useRef<MediaStream | null>(null);
+    const broadcastLockRef = useRef(false);
 
     const [clientId] = useState<string>(() =>
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -132,6 +165,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [objectUrl, setObjectUrl] = useState<string | null>(null);
     const [isDragging, setIsDragging] = useState(false);
     const [playing, setPlaying] = useState(false);
+    const [isBroadcasting, setIsBroadcasting] = useState(false);
+    const [autoplayBlocked, setAutoplayBlocked] = useState(false);
     const [isTranscoding, setIsTranscoding] = useState(false);
     const [audioFixProgress, setAudioFixProgress] = useState(0);
     const [syncStatus, setSyncStatus] = useState<
@@ -149,11 +184,220 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const playingRef = useRef(playing);
     const volumeRef = useRef(1);
     const mutedRef = useRef(false);
+    const lastProgressSentRef = useRef(0);
+    const guestTimeRef = useRef({ current: 0, duration: 0 });
+
+    // Subscribe to remote LiveKit local-file-video & local-file-audio tracks
+    const unknownTracks = useTracks(
+      [{ source: Track.Source.Unknown, withPlaceholder: false }],
+      { onlySubscribed: true }
+    );
+
+    const remoteVideoTrackRef = unknownTracks.find(
+      (t) =>
+        isTrackReference(t) &&
+        !t.participant.isLocal &&
+        t.publication.trackName === LOCAL_FILE_VIDEO_NAME
+    );
+
+    const remoteAudioTrackRef = unknownTracks.find(
+      (t) =>
+        isTrackReference(t) &&
+        !t.participant.isLocal &&
+        t.publication.trackName === LOCAL_FILE_AUDIO_NAME
+    );
+
+    const isReceivingStream = Boolean(!objectUrl && remoteVideoTrackRef);
 
     useEffect(() => {
       playingRef.current = playing;
       onPlayingChange?.(playing);
     }, [playing, onPlayingChange]);
+
+    // Sync guest volume & mute to remote local-file-audio track
+    useEffect(() => {
+      if (
+        remoteAudioTrackRef &&
+        isTrackReference(remoteAudioTrackRef) &&
+        remoteAudioTrackRef.publication.track instanceof RemoteAudioTrack
+      ) {
+        remoteAudioTrackRef.publication.track.setVolume(
+          mutedRef.current ? 0 : volumeRef.current
+        );
+      }
+    }, [remoteAudioTrackRef]);
+
+    // Attach remote local-file-video track to guest <video> element
+    useEffect(() => {
+      const videoEl = guestVideoRef.current;
+      if (
+        !isReceivingStream ||
+        !videoEl ||
+        !remoteVideoTrackRef ||
+        !isTrackReference(remoteVideoTrackRef)
+      ) {
+        return;
+      }
+
+      const track = remoteVideoTrackRef.publication.track;
+      if (!track) return;
+
+      track.attach(videoEl);
+      const tryPlay = async () => {
+        try {
+          await videoEl.play();
+          if (room && !room.canPlaybackAudio) {
+            setAutoplayBlocked(true);
+          } else {
+            setAutoplayBlocked(false);
+          }
+        } catch {
+          setAutoplayBlocked(true);
+        }
+      };
+      void tryPlay();
+
+      return () => {
+        track.detach(videoEl);
+      };
+    }, [isReceivingStream, remoteVideoTrackRef, room]);
+
+    // Smoothly interpolate guest progress bar while host stream is playing
+    useEffect(() => {
+      if (!isReceivingStream || !playing) return;
+      const interval = setInterval(() => {
+        const next = Math.min(
+          guestTimeRef.current.duration || guestTimeRef.current.current + 0.5,
+          guestTimeRef.current.current + 0.5
+        );
+        guestTimeRef.current.current = next;
+        onTimeUpdate?.(next, guestTimeRef.current.duration);
+      }, 500);
+      return () => clearInterval(interval);
+    }, [isReceivingStream, playing, onTimeUpdate]);
+
+    // Stop and unpublish any local-file LiveKit tracks
+    const stopBroadcast = useCallback(async () => {
+      const localParticipant = room?.localParticipant;
+
+      for (const pub of publishedPubsRef.current) {
+        try {
+          if (localParticipant && pub.track) {
+            await localParticipant.unpublishTrack(pub.track, true);
+          }
+          pub.track?.stop();
+        } catch {
+          // Ignore unpublish errors
+        }
+      }
+      publishedPubsRef.current = [];
+
+      if (localParticipant) {
+        for (const pub of localParticipant.trackPublications.values()) {
+          if (
+            pub.trackName === LOCAL_FILE_VIDEO_NAME ||
+            pub.trackName === LOCAL_FILE_AUDIO_NAME
+          ) {
+            try {
+              if (pub.track) {
+                await localParticipant.unpublishTrack(pub.track, true);
+                pub.track.stop();
+              }
+            } catch {
+              // Ignore cleanup errors
+            }
+          }
+        }
+      }
+
+      if (capturedStreamRef.current) {
+        capturedStreamRef.current.getTracks().forEach((t) => t.stop());
+        capturedStreamRef.current = null;
+      }
+
+      setIsBroadcasting(false);
+    }, [room]);
+
+    // Capture host <video> MediaStream and publish to LiveKit
+    const startBroadcast = useCallback(async () => {
+      if (
+        !room ||
+        room.state !== ConnectionState.Connected ||
+        !videoRef.current ||
+        !objectUrl ||
+        !isActiveMode ||
+        broadcastLockRef.current
+      ) {
+        return;
+      }
+
+      const videoEl = videoRef.current;
+      const getStream = videoEl.captureStream ?? videoEl.mozCaptureStream;
+      if (typeof getStream !== "function") {
+        return;
+      }
+
+      broadcastLockRef.current = true;
+      try {
+        await stopBroadcast();
+
+        const stream = getStream.call(videoEl);
+        capturedStreamRef.current = stream;
+
+        const videoTrack = stream.getVideoTracks()[0];
+        const audioTrack = stream.getAudioTracks()[0];
+
+        if (!videoTrack) {
+          return;
+        }
+
+        const pubs: LocalTrackPublication[] = [];
+        const videoPub = await room.localParticipant.publishTrack(videoTrack, {
+          name: LOCAL_FILE_VIDEO_NAME,
+          source: Track.Source.Unknown,
+          simulcast: false,
+          videoEncoding: {
+            maxBitrate: 3_500_000,
+            maxFramerate: 30,
+          },
+        });
+        pubs.push(videoPub);
+
+        if (audioTrack) {
+          const audioPub = await room.localParticipant.publishTrack(
+            audioTrack,
+            {
+              name: LOCAL_FILE_AUDIO_NAME,
+              source: Track.Source.Unknown,
+              dtx: false,
+              red: true,
+            }
+          );
+          pubs.push(audioPub);
+        }
+
+        publishedPubsRef.current = pubs;
+        setIsBroadcasting(true);
+      } catch (err) {
+        console.warn("Failed to broadcast local file stream:", err);
+      } finally {
+        broadcastLockRef.current = false;
+      }
+    }, [room, objectUrl, isActiveMode, stopBroadcast]);
+
+    // Unpublish if host switches away from Local File mode
+    useEffect(() => {
+      if (!isActiveMode && isBroadcasting) {
+        void stopBroadcast();
+      }
+    }, [isActiveMode, isBroadcasting, stopBroadcast]);
+
+    // Cleanup on unmount
+    useEffect(() => {
+      return () => {
+        void stopBroadcast();
+      };
+    }, [stopBroadcast]);
 
     useImperativeHandle(
       ref,
@@ -182,15 +426,33 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (videoRef.current) {
             videoRef.current.volume = clamped;
           }
+          if (
+            remoteAudioTrackRef &&
+            isTrackReference(remoteAudioTrackRef) &&
+            remoteAudioTrackRef.publication.track instanceof RemoteAudioTrack
+          ) {
+            remoteAudioTrackRef.publication.track.setVolume(
+              mutedRef.current ? 0 : clamped
+            );
+          }
         },
         setMuted: (muted: boolean) => {
           mutedRef.current = muted;
           if (videoRef.current) {
             videoRef.current.muted = muted;
           }
+          if (
+            remoteAudioTrackRef &&
+            isTrackReference(remoteAudioTrackRef) &&
+            remoteAudioTrackRef.publication.track instanceof RemoteAudioTrack
+          ) {
+            remoteAudioTrackRef.publication.track.setVolume(
+              muted ? 0 : volumeRef.current
+            );
+          }
         },
       }),
-      []
+      [remoteAudioTrackRef]
     );
 
     // Revoke object URL on change or unmount
@@ -214,11 +476,16 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         const channel = channelRef.current;
         if (!channel) return;
 
+        const videoEl = videoRef.current;
         const payload: FileSyncPayload = {
           action,
           playing: overrides?.playing ?? playingRef.current,
-          currentTime:
-            overrides?.currentTime ?? videoRef.current?.currentTime ?? 0,
+          currentTime: overrides?.currentTime ?? videoEl?.currentTime ?? 0,
+          duration:
+            overrides?.duration ??
+            (videoEl && Number.isFinite(videoEl.duration)
+              ? videoEl.duration
+              : 0),
           sentAt: Date.now(),
           senderId: clientId,
         };
@@ -232,7 +499,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       [clientId]
     );
 
-    // Subscribe to Supabase Broadcast on sync-${roomId} for local file playback sync
+    // Subscribe to Supabase Broadcast for local file playback sync & guest progress bar
     useEffect(() => {
       const supabase = getSupabaseClient();
       if (!supabase) return;
@@ -248,14 +515,26 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           const data = payload as FileSyncPayload;
           if (!data || data.senderId === clientId) return;
 
-          const videoEl = videoRef.current;
-          if (!videoEl) return;
-
-          isRemoteRef.current = true;
-
           const latencySeconds = Math.max(0, (Date.now() - data.sentAt) / 1000);
           const targetTime =
             data.currentTime + (data.playing ? latencySeconds : 0);
+
+          // Guest receiving LiveKit stream: update progress bar state directly
+          const videoEl = videoRef.current;
+          if (!videoEl) {
+            guestTimeRef.current = {
+              current: targetTime,
+              duration: data.duration || guestTimeRef.current.duration,
+            };
+            setPlaying(data.playing);
+            onTimeUpdate?.(
+              guestTimeRef.current.current,
+              guestTimeRef.current.duration
+            );
+            return;
+          }
+
+          isRemoteRef.current = true;
 
           if (Number.isFinite(targetTime)) {
             const localTime = videoEl.currentTime || 0;
@@ -269,13 +548,15 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             }
           }
 
-          if (data.playing) {
-            safePlay(videoEl);
-          } else {
-            videoEl.pause();
+          if (data.action !== "progress") {
+            if (data.playing) {
+              safePlay(videoEl);
+            } else {
+              videoEl.pause();
+            }
+            setPlaying(data.playing);
           }
 
-          setPlaying(data.playing);
           releaseRemoteGuard();
         })
         .on("broadcast", { event: "request-file-sync" }, ({ payload }) => {
@@ -283,13 +564,15 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (req?.senderId === clientId) return;
           if (!videoRef.current) return;
 
+          const v = videoRef.current;
           void channel.send({
             type: "broadcast",
             event: "file-sync",
             payload: {
               action: "sync_state",
-              playing: !videoRef.current.paused,
-              currentTime: videoRef.current.currentTime || 0,
+              playing: !v.paused,
+              currentTime: v.currentTime || 0,
+              duration: Number.isFinite(v.duration) ? v.duration : 0,
               sentAt: Date.now(),
               senderId: clientId,
             } satisfies FileSyncPayload,
@@ -319,7 +602,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         channelRef.current = null;
         void supabase.removeChannel(channel);
       };
-    }, [roomId, clientId, releaseRemoteGuard]);
+    }, [roomId, clientId, releaseRemoteGuard, onTimeUpdate]);
 
     const repairAudioWithFFmpeg = useCallback(async () => {
       const file = selectedFileRef.current;
@@ -402,6 +685,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           play: currentVideo ? !currentVideo.paused : false,
         };
 
+        await stopBroadcast();
         audioFixedRef.current = true;
         setObjectUrl((prevUrl) => {
           if (prevUrl) URL.revokeObjectURL(prevUrl);
@@ -418,13 +702,15 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         setIsTranscoding(false);
         setAudioFixProgress(0);
       }
-    }, []);
+    }, [stopBroadcast]);
 
     const handleFile = (file: File) => {
       setCodecError(null);
       selectedFileRef.current = file;
       audioFixedRef.current = false;
       pendingRestoreRef.current = null;
+      void stopBroadcast();
+
       if (objectUrl) {
         URL.revokeObjectURL(objectUrl);
       }
@@ -444,6 +730,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     };
 
     const handleClearFile = () => {
+      void stopBroadcast();
       selectedFileRef.current = null;
       audioFixedRef.current = false;
       pendingRestoreRef.current = null;
@@ -454,12 +741,18 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       setFileName(null);
       setCodecError(null);
       setPlaying(false);
+      onTimeUpdate?.(0, 0);
     };
 
     const handlePlay = () => {
       if (isRemoteRef.current) return;
       setPlaying(true);
       broadcastEvent("play", { playing: true });
+
+      // Ensure audio track is captured if browser only exposes it after play starts
+      if (publishedPubsRef.current.length < 2) {
+        void startBroadcast();
+      }
     };
 
     const handlePause = () => {
@@ -483,6 +776,26 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       });
     };
 
+    const handleGuestUnlockAutoplay = async () => {
+      try {
+        if (room) {
+          await room.startAudio();
+        }
+        if (guestVideoRef.current) {
+          await guestVideoRef.current.play();
+        }
+        setAutoplayBlocked(false);
+      } catch {
+        // Keep pill visible if still blocked
+      }
+    };
+
+    const streamerName =
+      remoteVideoTrackRef && isTrackReference(remoteVideoTrackRef)
+        ? remoteVideoTrackRef.participant.name ||
+          remoteVideoTrackRef.participant.identity
+        : "Host";
+
     return (
       <div
         className={`flex w-full flex-col bg-[#050507] ${
@@ -492,111 +805,123 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         {/* Top Toolbar (hidden in fullscreen) */}
         {!isFullscreen && (
           <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-2.5 py-1.5 lg:px-4 lg:py-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 lg:gap-2">
-            <FileVideo className="h-4 w-4 shrink-0 text-amber-500" />
-            <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
-              {fileName ?? "No local video selected"}
-            </span>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5 lg:gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="video/*,.mkv,.mp4,.webm,.mov,.avi"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) handleFile(file);
-                e.target.value = "";
-              }}
-              className="hidden"
-            />
-
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              title={objectUrl ? "Change File" : "Pick Movie"}
-              aria-label={objectUrl ? "Change File" : "Pick Movie"}
-              className={`inline-flex items-center gap-1.5 rounded-xl p-1.5 text-xs transition lg:px-3 lg:py-1.5 ${
-                objectUrl
-                  ? "border border-white/10 bg-[#1A1B21] font-medium text-zinc-200 hover:bg-zinc-800"
-                  : "bg-amber-500 font-semibold text-[#09090B] hover:bg-amber-400"
-              }`}
-            >
-              <Upload
-                className={`h-3.5 w-3.5 ${
-                  objectUrl ? "text-zinc-400" : "text-[#09090B]"
-                }`}
-              />
-              <span className="hidden lg:inline">
-                {objectUrl ? "Change File" : "Pick Movie"}
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 lg:gap-2">
+              <FileVideo className="h-4 w-4 shrink-0 text-amber-500" />
+              <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
+                {objectUrl
+                  ? fileName
+                  : isReceivingStream
+                  ? `Watching ${streamerName}'s stream`
+                  : "No local video selected"}
               </span>
-            </button>
-
-            {objectUrl && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => void repairAudioWithFFmpeg()}
-                  disabled={isTranscoding}
-                  title="Fix silent/unsupported audio (AC-3 / E-AC-3 / DTS)"
-                  aria-label="Fix Audio"
-                  className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 lg:px-2.5 lg:py-1.5"
-                >
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400 lg:h-3 lg:w-3" />
-                  <span className="hidden lg:inline">Fix Audio</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleManualResync}
-                  disabled={syncStatus !== "connected"}
-                  title="Re-sync local playback with room"
-                  aria-label="Re-sync local playback with room"
-                  className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 lg:px-2.5 lg:py-1.5"
-                >
-                  <RefreshCw className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
-                  <span className="hidden lg:inline">Sync</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleClearFile}
-                  title="Remove file"
-                  aria-label="Remove file"
-                  className="rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
-
-            <span
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium ${
-                syncStatus === "connected"
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  : syncStatus === "connecting"
-                  ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                  : syncStatus === "error"
-                  ? "border-red-500/30 bg-red-500/10 text-red-300"
-                  : "border-zinc-700 bg-zinc-800/80 text-zinc-400"
-              }`}
-            >
-              {syncStatus === "connected" ? (
-                <Wifi className="h-3 w-3" />
-              ) : (
-                <WifiOff className="h-3 w-3" />
+              {isBroadcasting && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span className="hidden sm:inline">Streaming to room</span>
+                </span>
               )}
-              <span className="hidden lg:inline">
-                {syncStatus === "connected"
-                  ? "Synced"
-                  : syncStatus === "connecting"
-                  ? "Connecting"
-                  : syncStatus === "error"
-                  ? "Sync Error"
-                  : "Offline"}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5 lg:gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="video/*,.mkv,.mp4,.webm,.mov,.avi"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleFile(file);
+                  e.target.value = "";
+                }}
+                className="hidden"
+              />
+
+              {!isReceivingStream && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title={objectUrl ? "Change File" : "Pick Movie"}
+                  aria-label={objectUrl ? "Change File" : "Pick Movie"}
+                  className={`inline-flex items-center gap-1.5 rounded-xl p-1.5 text-xs transition lg:px-3 lg:py-1.5 ${
+                    objectUrl
+                      ? "border border-white/10 bg-[#1A1B21] font-medium text-zinc-200 hover:bg-zinc-800"
+                      : "bg-amber-500 font-semibold text-[#09090B] hover:bg-amber-400"
+                  }`}
+                >
+                  <Upload
+                    className={`h-3.5 w-3.5 ${
+                      objectUrl ? "text-zinc-400" : "text-[#09090B]"
+                    }`}
+                  />
+                  <span className="hidden lg:inline">
+                    {objectUrl ? "Change File" : "Pick Movie"}
+                  </span>
+                </button>
+              )}
+
+              {objectUrl && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void repairAudioWithFFmpeg()}
+                    disabled={isTranscoding}
+                    title="Fix silent/unsupported audio (AC-3 / E-AC-3 / DTS)"
+                    aria-label="Fix Audio"
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 lg:px-2.5 lg:py-1.5"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400 lg:h-3 lg:w-3" />
+                    <span className="hidden lg:inline">Fix Audio</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleManualResync}
+                    disabled={syncStatus !== "connected"}
+                    title="Re-sync local playback with room"
+                    aria-label="Re-sync local playback with room"
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 lg:px-2.5 lg:py-1.5"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+                    <span className="hidden lg:inline">Sync</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearFile}
+                    title="Remove file"
+                    aria-label="Remove file"
+                    className="rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium ${
+                  syncStatus === "connected"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    : syncStatus === "connecting"
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                    : syncStatus === "error"
+                    ? "border-red-500/30 bg-red-500/10 text-red-300"
+                    : "border-zinc-700 bg-zinc-800/80 text-zinc-400"
+                }`}
+              >
+                {syncStatus === "connected" ? (
+                  <Wifi className="h-3 w-3" />
+                ) : (
+                  <WifiOff className="h-3 w-3" />
+                )}
+                <span className="hidden lg:inline">
+                  {syncStatus === "connected"
+                    ? "Synced"
+                    : syncStatus === "connecting"
+                    ? "Connecting"
+                    : syncStatus === "error"
+                    ? "Sync Error"
+                    : "Offline"}
+                </span>
               </span>
-            </span>
+            </div>
           </div>
-        </div>
         )}
 
         {/* Stage Area */}
@@ -608,7 +933,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           onDragLeave={() => setIsDragging(false)}
           onDrop={handleDrop}
           className={`relative flex w-full items-center justify-center overflow-hidden bg-black ${
-            isFullscreen ? "h-full flex-1" : "aspect-video lg:aspect-auto lg:flex-1"
+            isFullscreen
+              ? "h-full flex-1"
+              : "aspect-video lg:aspect-auto lg:flex-1"
           }`}
         >
           {(codecError || syncError) && (
@@ -654,6 +981,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                     Number.isFinite(videoEl.duration) ? videoEl.duration : 0
                   );
                 }
+                void startBroadcast();
                 if (channelRef.current && syncStatus === "connected") {
                   void channelRef.current.send({
                     type: "broadcast",
@@ -663,16 +991,27 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 }
               }}
               onTimeUpdate={() => {
-                const videoEl = videoRef.current as WebKitVideoElement | null;
+                const videoEl = videoRef.current;
                 if (!videoEl) return;
-                onTimeUpdate?.(
-                  videoEl.currentTime || 0,
-                  Number.isFinite(videoEl.duration) ? videoEl.duration : 0
-                );
+                const cur = videoEl.currentTime || 0;
+                const dur = Number.isFinite(videoEl.duration)
+                  ? videoEl.duration
+                  : 0;
+                onTimeUpdate?.(cur, dur);
+
+                const now = Date.now();
+                if (!videoEl.paused && now - lastProgressSentRef.current > 1000) {
+                  lastProgressSentRef.current = now;
+                  broadcastEvent("progress", {
+                    playing: true,
+                    currentTime: cur,
+                    duration: dur,
+                  });
+                }
 
                 if (
                   !videoEl.paused &&
-                  videoEl.currentTime > 1.5 &&
+                  cur > 1.5 &&
                   !audioFixedRef.current &&
                   !isTranscodingRef.current &&
                   typeof videoEl.webkitAudioDecodedByteCount === "number" &&
@@ -691,7 +1030,33 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               }
               className="h-full w-full cursor-pointer bg-black object-contain"
             />
-          ) : (
+          ) : isReceivingStream ? (
+            <div
+              data-video-surface="true"
+              className="relative flex h-full w-full items-center justify-center bg-black"
+            >
+              <video
+                ref={guestVideoRef}
+                playsInline
+                autoPlay
+                muted
+                className="h-full w-full object-contain"
+              />
+              {autoplayBlocked && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleGuestUnlockAutoplay();
+                  }}
+                  className="absolute z-30 inline-flex items-center gap-2 rounded-full bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 shadow-[0_0_24px_rgba(245,158,11,0.5)] transition hover:bg-amber-400 active:scale-95"
+                >
+                  <Volume2 className="h-4 w-4" />
+                  Tap to Watch &amp; Unmute
+                </button>
+              )}
+            </div>
+          ) : isHost ? (
             <div
               onClick={() => fileInputRef.current?.click()}
               className={`mx-4 flex max-w-md cursor-pointer flex-col items-center rounded-2xl border-2 border-dashed px-6 py-7 text-center transition ${
@@ -707,21 +1072,43 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 Drop a Local Video or Click to Browse
               </h2>
               <p className="mt-1.5 text-xs text-zinc-400">
-                Select the same local video file on each device for zero-lag
-                synced playback (
+                Streams live from your browser to everyone in the room (
                 <code className="font-mono text-zinc-300">.mp4</code>,{" "}
                 <code className="font-mono text-zinc-300">.webm</code>,{" "}
                 <code className="font-mono text-zinc-300">.mkv</code>,{" "}
-                <code className="font-mono text-zinc-300">.mov</code>).
+                <code className="font-mono text-zinc-300">.mov</code>) — guests
+                don&apos;t need the file.
               </p>
               <div className="mt-3.5 flex items-start gap-1.5 rounded-lg border border-white/10 bg-zinc-950/70 px-3 py-2 text-left text-[11px] text-zinc-400">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
                 <span>
-                  Guests without the file? Ask the host to use{" "}
-                  <strong className="text-zinc-200">Screen Share</strong>{" "}
-                  instead.
+                  Unsupported <code className="font-mono">.mkv</code> audio is
+                  auto-repaired in-browser, or use{" "}
+                  <strong className="text-zinc-200">Screen Share</strong> with
+                  VLC.
                 </span>
               </div>
+            </div>
+          ) : (
+            <div className="mx-4 flex max-w-sm flex-col items-center px-6 py-7 text-center">
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121317] text-amber-500 shadow-lg">
+                <Radio className="h-6 w-6 animate-pulse" />
+              </div>
+              <h2 className="font-heading text-sm font-semibold text-zinc-100 sm:text-base">
+                Waiting for host to stream a local video...
+              </h2>
+              <p className="mt-1.5 text-xs text-zinc-400">
+                Once the host picks a movie, it will stream right here
+                automatically with audio.
+              </p>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#1A1B21] px-3 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800"
+              >
+                <Upload className="h-3 w-3 text-amber-400" />
+                Or load a video file yourself
+              </button>
             </div>
           )}
         </div>

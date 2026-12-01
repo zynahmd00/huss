@@ -350,6 +350,34 @@ function ScreenShareAudioController({
   return null;
 }
 
+function LocalFileStreamWatcher({
+  onLocalFileStreamActiveChange,
+}: {
+  onLocalFileStreamActiveChange: (active: boolean) => void;
+}) {
+  const room = useRoomContext();
+  const unknownTracks = useTracks(
+    [{ source: Track.Source.Unknown, withPlaceholder: false }],
+    { onlySubscribed: false }
+  );
+
+  useEffect(() => {
+    const hasRemoteLocalFile = unknownTracks.some(
+      (t) =>
+        isTrackReference(t) &&
+        t.participant.identity !== room.localParticipant.identity &&
+        t.publication.trackName === "local-file-video"
+    );
+    onLocalFileStreamActiveChange(hasRemoteLocalFile);
+  }, [
+    unknownTracks,
+    room.localParticipant.identity,
+    onLocalFileStreamActiveChange,
+  ]);
+
+  return null;
+}
+
 function ScreenShareWatcher({
   onScreenStateChange,
 }: {
@@ -634,6 +662,7 @@ function TheaterContent({
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stageModeRef = useRef<StageMode>(stageMode);
   const prevScreenActiveRef = useRef(false);
+  const prevLocalFileActiveRef = useRef(false);
   const linkTimeRef = useRef(linkTime);
   const fileTimeRef = useRef(fileTime);
 
@@ -744,6 +773,13 @@ function TheaterContent({
     },
     []
   );
+
+  const handleLocalFileStreamChange = useCallback((active: boolean) => {
+    if (!prevLocalFileActiveRef.current && active) {
+      setStageMode("file");
+    }
+    prevLocalFileActiveRef.current = active;
+  }, []);
 
   const handleCopyInvite = async () => {
     try {
@@ -976,6 +1012,9 @@ function TheaterContent({
         <>
           <RoomAudioRenderer />
           <ScreenShareWatcher onScreenStateChange={handleScreenStateChange} />
+          <LocalFileStreamWatcher
+            onLocalFileStreamActiveChange={handleLocalFileStreamChange}
+          />
           <ScreenShareAudioController volume={volume} muted={muted} />
         </>
       )}
@@ -1328,6 +1367,8 @@ function TheaterContent({
                 ref={filePlayerRef}
                 roomId={roomId}
                 username={username}
+                isHost={isHost}
+                isActiveMode={stageMode === "file"}
                 isFullscreen={isFullscreen}
                 onPlayingChange={setFilePlaying}
                 onTimeUpdate={handleFileTimeUpdate}
@@ -1490,7 +1531,10 @@ function TheaterContent({
                               activeTime.current,
                               activeTime.duration || 0
                             )}
-                            disabled={!activeTime.duration}
+                            disabled={
+                              !activeTime.duration ||
+                              (stageMode === "file" && !isHost)
+                            }
                             onChange={(e) => {
                               handleSeek(Number(e.target.value));
                               if (isFullscreen) {
@@ -1631,7 +1675,10 @@ function TheaterContent({
                             activeTime.current,
                             activeTime.duration || 0
                           )}
-                          disabled={!activeTime.duration}
+                          disabled={
+                            !activeTime.duration ||
+                            (stageMode === "file" && !isHost)
+                          }
                           onChange={(e) => handleSeek(Number(e.target.value))}
                           style={{
                             background: `linear-gradient(to right, #f59e0b ${pct}%, #3f3f46 ${pct}%)`,
