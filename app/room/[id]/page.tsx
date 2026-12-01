@@ -793,20 +793,29 @@ function TheaterContent({
       }
     };
 
+    const handleRoomEvent = (...args: unknown[]) => {
+      const maybeParticipant = args.find(
+        (a): a is { isLocal?: boolean } =>
+          typeof a === "object" && a !== null && "isLocal" in a
+      );
+      if (maybeParticipant?.isLocal) return;
+      checkRemoteLocalFile();
+    };
+
     checkRemoteLocalFile();
 
-    livekitRoom.on(RoomEvent.TrackSubscribed, checkRemoteLocalFile);
-    livekitRoom.on(RoomEvent.TrackUnsubscribed, checkRemoteLocalFile);
-    livekitRoom.on(RoomEvent.TrackPublished, checkRemoteLocalFile);
-    livekitRoom.on(RoomEvent.TrackUnpublished, checkRemoteLocalFile);
-    livekitRoom.on(RoomEvent.ParticipantDisconnected, checkRemoteLocalFile);
+    livekitRoom.on(RoomEvent.TrackSubscribed, handleRoomEvent);
+    livekitRoom.on(RoomEvent.TrackUnsubscribed, handleRoomEvent);
+    livekitRoom.on(RoomEvent.TrackPublished, handleRoomEvent);
+    livekitRoom.on(RoomEvent.TrackUnpublished, handleRoomEvent);
+    livekitRoom.on(RoomEvent.ParticipantDisconnected, handleRoomEvent);
 
     return () => {
-      livekitRoom.off(RoomEvent.TrackSubscribed, checkRemoteLocalFile);
-      livekitRoom.off(RoomEvent.TrackUnsubscribed, checkRemoteLocalFile);
-      livekitRoom.off(RoomEvent.TrackPublished, checkRemoteLocalFile);
-      livekitRoom.off(RoomEvent.TrackUnpublished, checkRemoteLocalFile);
-      livekitRoom.off(RoomEvent.ParticipantDisconnected, checkRemoteLocalFile);
+      livekitRoom.off(RoomEvent.TrackSubscribed, handleRoomEvent);
+      livekitRoom.off(RoomEvent.TrackUnsubscribed, handleRoomEvent);
+      livekitRoom.off(RoomEvent.TrackPublished, handleRoomEvent);
+      livekitRoom.off(RoomEvent.TrackUnpublished, handleRoomEvent);
+      livekitRoom.off(RoomEvent.ParticipantDisconnected, handleRoomEvent);
     };
   }, [livekitRoom]);
 

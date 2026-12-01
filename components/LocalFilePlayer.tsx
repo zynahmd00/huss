@@ -152,7 +152,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
     const publishedPubsRef = useRef<LocalTrackPublication[]>([]);
     const capturedStreamRef = useRef<MediaStream | null>(null);
-    const broadcastLockRef = useRef(false);
+    const isPublishingRef = useRef(false);
+    const publishedObjectUrlRef = useRef<string | null>(null);
+    const publishTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [clientId] = useState<string>(() =>
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -260,20 +262,32 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         });
       };
 
+      const handleRoomEvent = (
+        ...args: unknown[]
+      ) => {
+        // Ignore events emitted for the local participant
+        const maybeParticipant = args.find(
+          (a): a is { isLocal?: boolean } =>
+            typeof a === "object" && a !== null && "isLocal" in a
+        );
+        if (maybeParticipant?.isLocal) return;
+        scanRemoteTracks();
+      };
+
       queueMicrotask(scanRemoteTracks);
 
-      room.on(RoomEvent.TrackSubscribed, scanRemoteTracks);
-      room.on(RoomEvent.TrackUnsubscribed, scanRemoteTracks);
-      room.on(RoomEvent.TrackPublished, scanRemoteTracks);
-      room.on(RoomEvent.TrackUnpublished, scanRemoteTracks);
-      room.on(RoomEvent.ParticipantDisconnected, scanRemoteTracks);
+      room.on(RoomEvent.TrackSubscribed, handleRoomEvent);
+      room.on(RoomEvent.TrackUnsubscribed, handleRoomEvent);
+      room.on(RoomEvent.TrackPublished, handleRoomEvent);
+      room.on(RoomEvent.TrackUnpublished, handleRoomEvent);
+      room.on(RoomEvent.ParticipantDisconnected, handleRoomEvent);
 
       return () => {
-        room.off(RoomEvent.TrackSubscribed, scanRemoteTracks);
-        room.off(RoomEvent.TrackUnsubscribed, scanRemoteTracks);
-        room.off(RoomEvent.TrackPublished, scanRemoteTracks);
-        room.off(RoomEvent.TrackUnpublished, scanRemoteTracks);
-        room.off(RoomEvent.ParticipantDisconnected, scanRemoteTracks);
+        room.off(RoomEvent.TrackSubscribed, handleRoomEvent);
+        room.off(RoomEvent.TrackUnsubscribed, handleRoomEvent);
+        room.off(RoomEvent.TrackPublished, handleRoomEvent);
+        room.off(RoomEvent.TrackUnpublished, handleRoomEvent);
+        room.off(RoomEvent.ParticipantDisconnected, handleRoomEvent);
       };
     }, [room]);
 
@@ -337,16 +351,20 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       return () => clearInterval(interval);
     }, [isReceivingStream, playing]);
 
-    // Stop and unpublish any local-file LiveKit tracks
+    // Stop and unpublish any local-file LiveKit tracks (stopOnUnpublish = false)
     const stopBroadcast = useCallback(async () => {
+      if (publishTimerRef.current) {
+        clearTimeout(publishTimerRef.current);
+        publishTimerRef.current = null;
+      }
+
       const localParticipant = room?.localParticipant;
 
       for (const pub of publishedPubsRef.current) {
         try {
           if (localParticipant && pub.track) {
-            await localParticipant.unpublishTrack(pub.track, true);
+            await localParticipant.unpublishTrack(pub.track, false);
           }
-          pub.track?.stop();
         } catch {
           // Ignore unpublish errors
         }
@@ -361,8 +379,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           ) {
             try {
               if (pub.track) {
-                await localParticipant.unpublishTrack(pub.track, true);
-                pub.track.stop();
+                await localParticipant.unpublishTrack(pub.track, false);
               }
             } catch {
               // Ignore cleanup errors
@@ -371,15 +388,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         }
       }
 
-      if (capturedStreamRef.current) {
-        capturedStreamRef.current.getTracks().forEach((t) => t.stop());
-        capturedStreamRef.current = null;
-      }
-
+      capturedStreamRef.current = null;
+      publishedObjectUrlRef.current = null;
       setIsBroadcasting(false);
     }, [room]);
 
-    // Capture host <video> MediaStream and publish to LiveKit
+    // Capture host <video> MediaStream and publish once per objectUrl (simulcast: false)
     const startBroadcast = useCallback(async () => {
       if (
         !room ||
@@ -387,26 +401,41 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         !videoRef.current ||
         !objectUrl ||
         !isActiveMode ||
-        broadcastLockRef.current
+        isPublishingRef.current ||
+        publishedObjectUrlRef.current === objectUrl
       ) {
         return;
       }
 
       const videoEl = videoRef.current;
+      if (
+        videoEl.readyState < 2 ||
+        videoEl.videoWidth <= 0 ||
+        videoEl.videoHeight <= 0
+      ) {
+        return;
+      }
+
       const getStream = videoEl.captureStream ?? videoEl.mozCaptureStream;
       if (typeof getStream !== "function") {
         return;
       }
 
-      broadcastLockRef.current = true;
+      isPublishingRef.current = true;
       try {
         await stopBroadcast();
 
         const stream = getStream.call(videoEl);
         capturedStreamRef.current = stream;
 
-        const videoTrack = stream.getVideoTracks()[0];
-        const audioTrack = stream.getAudioTracks()[0];
+        const videoTrack = stream
+          .getVideoTracks()
+          .find((t) => t.readyState === "live");
+        const audioTracks = stream.getAudioTracks();
+        const audioTrack =
+          audioTracks.length > 0
+            ? audioTracks.find((t) => t.readyState === "live")
+            : undefined;
 
         if (!videoTrack) {
           return;
@@ -416,10 +445,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         const videoPub = await room.localParticipant.publishTrack(videoTrack, {
           name: LOCAL_FILE_VIDEO_NAME,
           source: Track.Source.Unknown,
-          simulcast: true,
+          simulcast: false,
           videoEncoding: {
-            maxBitrate: 2_000_000,
-            maxFramerate: 30,
+            maxBitrate: 1_500_000,
+            maxFramerate: 24,
           },
         });
         pubs.push(videoPub);
@@ -438,11 +467,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         }
 
         publishedPubsRef.current = pubs;
+        publishedObjectUrlRef.current = objectUrl;
         setIsBroadcasting(true);
       } catch (err) {
         console.warn("Failed to broadcast local file stream:", err);
       } finally {
-        broadcastLockRef.current = false;
+        isPublishingRef.current = false;
       }
     }, [room, objectUrl, isActiveMode, stopBroadcast]);
 
@@ -799,11 +829,23 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       if (isRemoteRef.current) return;
       setPlaying(true);
       broadcastEvent("play", { playing: true });
+    };
 
-      // Ensure audio track is captured if browser only exposes it after play starts
-      if (publishedPubsRef.current.length < 2) {
-        void startBroadcast();
+    const handlePlaying = () => {
+      if (
+        !objectUrl ||
+        isPublishingRef.current ||
+        publishedObjectUrlRef.current === objectUrl
+      ) {
+        return;
       }
+      if (publishTimerRef.current) {
+        clearTimeout(publishTimerRef.current);
+      }
+      publishTimerRef.current = setTimeout(() => {
+        publishTimerRef.current = null;
+        void startBroadcast();
+      }, 300);
     };
 
     const handlePause = () => {
@@ -1028,7 +1070,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                     Number.isFinite(videoEl.duration) ? videoEl.duration : 0
                   );
                 }
-                void startBroadcast();
                 if (channelRef.current && syncStatus === "connected") {
                   void channelRef.current.send({
                     type: "broadcast",
@@ -1068,6 +1109,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 }
               }}
               onPlay={handlePlay}
+              onPlaying={handlePlaying}
               onPause={handlePause}
               onSeeked={handleSeeked}
               onError={() =>
