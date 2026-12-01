@@ -19,6 +19,7 @@ import {
   AlertCircle,
   Film,
   Link2,
+  Pause,
   Play,
   RefreshCw,
   Wifi,
@@ -48,6 +49,9 @@ interface SyncedPlayerProps {
   username: string;
   isHost?: boolean;
   isFullscreen?: boolean;
+  showCenterControls?: boolean;
+  centerFlash?: "play" | "pause" | null;
+  onCenterTogglePlay?: () => void;
   onPlayingChange?: (playing: boolean) => void;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
   onMediaTypeChange?: (isYouTube: boolean) => void;
@@ -183,6 +187,9 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
       roomId,
       username,
       isFullscreen = false,
+      showCenterControls = false,
+      centerFlash = null,
+      onCenterTogglePlay,
       onPlayingChange,
       onTimeUpdate,
       onMediaTypeChange,
@@ -793,6 +800,39 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
               </code>{" "}
               URL above to watch together in real time.
             </p>
+          </div>
+        )}
+
+        {/* True-centered Play/Pause Flash & Fullscreen Center Overlay (direct video only) */}
+        {mediaUrl && !youtubeId && centerFlash && !showCenterControls && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-white/15 bg-[#14151A]/85 text-white shadow-2xl backdrop-blur-md">
+              {centerFlash === "play" ? (
+                <Play className="h-6 w-6 translate-x-[1.5px] fill-current" />
+              ) : (
+                <Pause className="h-6 w-6 fill-current" />
+              )}
+            </div>
+          </div>
+        )}
+
+        {mediaUrl && !youtubeId && showCenterControls && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCenterTogglePlay?.();
+              }}
+              aria-label={playing ? "Pause" : "Play"}
+              className="pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full border border-white/20 bg-[#14151A]/80 text-white shadow-2xl backdrop-blur-md transition hover:scale-105 hover:bg-[#1A1B21] active:scale-95"
+            >
+              {playing ? (
+                <Pause className="h-6 w-6 fill-current" />
+              ) : (
+                <Play className="h-6 w-6 translate-x-[1.5px] fill-current" />
+              )}
+            </button>
           </div>
         )}
       </div>

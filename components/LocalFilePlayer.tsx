@@ -30,6 +30,8 @@ import {
   FileVideo,
   Info,
   Loader2,
+  Pause,
+  Play,
   Radio,
   RefreshCw,
   Trash2,
@@ -57,6 +59,9 @@ interface LocalFilePlayerProps {
   isHost?: boolean;
   isActiveMode?: boolean;
   isFullscreen?: boolean;
+  showCenterControls?: boolean;
+  centerFlash?: "play" | "pause" | null;
+  onCenterTogglePlay?: () => void;
   onPlayingChange?: (playing: boolean) => void;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
 }
@@ -146,6 +151,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       isHost = false,
       isActiveMode = true,
       isFullscreen = false,
+      showCenterControls = false,
+      centerFlash = null,
+      onCenterTogglePlay,
       onPlayingChange,
       onTimeUpdate,
     },
@@ -176,6 +184,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [isDragging, setIsDragging] = useState(false);
     const [playing, setPlaying] = useState(false);
     const [isBroadcasting, setIsBroadcasting] = useState(false);
+    const [streamQuality, setStreamQuality] = useState<"540p" | "720p">("540p");
     const [autoplayBlocked, setAutoplayBlocked] = useState(false);
     const [isTranscoding, setIsTranscoding] = useState(false);
     const [audioFixProgress, setAudioFixProgress] = useState(0);
@@ -428,149 +437,165 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       setIsBroadcasting(false);
     }, [room, stopDrawLoop]);
 
-    // Crash-safe 720p <canvas> + Web Audio API + VP8 broadcast (triggered by user click)
-    const startBroadcast = useCallback(async () => {
-      if (
-        !room ||
-        room.state !== ConnectionState.Connected ||
-        !videoRef.current ||
-        !objectUrl ||
-        !isActiveMode ||
-        isPublishingRef.current
-      ) {
-        return;
-      }
-
-      const videoEl = videoRef.current;
-      if (videoEl.readyState < 1) {
-        setCodecError("Wait for the video to finish loading before streaming.");
-        return;
-      }
-
-      isPublishingRef.current = true;
-      setCodecError(null);
-
-      try {
-        await stopBroadcast();
-
-        // 1. Scale offscreen <canvas> to fit 1280x720 with even dimensions
-        const srcW = videoEl.videoWidth || 1280;
-        const srcH = videoEl.videoHeight || 720;
-        const scale = Math.min(1, 1280 / srcW, 720 / srcH);
-        const targetW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
-        const targetH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
-
-        const canvas = document.createElement("canvas");
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx2d = canvas.getContext("2d");
-        if (!ctx2d) {
-          throw new Error("2D canvas context unavailable");
-        }
-        canvasRef.current = canvas;
-
-        // Draw initial frame if ready
-        if (videoEl.readyState >= 2) {
-          ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+    // Crash-safe 540p/720p <canvas> + Web Audio API + VP8 broadcast (triggered by user click)
+    const startBroadcast = useCallback(
+      async (qualityOverride?: "540p" | "720p") => {
+        if (
+          !room ||
+          room.state !== ConnectionState.Connected ||
+          !videoRef.current ||
+          !objectUrl ||
+          !isActiveMode ||
+          isPublishingRef.current
+        ) {
+          return;
         }
 
-        // Start ~24fps draw loop
-        drawLoopActiveRef.current = true;
-        if (typeof videoEl.requestVideoFrameCallback === "function") {
-          let lastDraw = 0;
-          const step = () => {
-            if (!drawLoopActiveRef.current) return;
-            const now = performance.now();
-            if (
-              now - lastDraw >= 40 &&
-              !videoEl.paused &&
-              videoEl.readyState >= 2
-            ) {
-              ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
-              lastDraw = now;
-            }
-            drawVfcIdRef.current =
-              videoEl.requestVideoFrameCallback?.(step) ?? null;
-          };
-          drawVfcIdRef.current = videoEl.requestVideoFrameCallback(step);
-        } else {
-          drawTimerRef.current = setInterval(() => {
-            if (
-              drawLoopActiveRef.current &&
-              !videoEl.paused &&
-              videoEl.readyState >= 2
-            ) {
-              ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
-            }
-          }, 1000 / 24);
+        const videoEl = videoRef.current;
+        if (videoEl.readyState < 1) {
+          setCodecError("Wait for the video to finish loading before streaming.");
+          return;
         }
 
-        const canvasStream = canvas.captureStream(24);
-        const videoTrack = canvasStream.getVideoTracks()[0];
-        if (!videoTrack) {
-          throw new Error("Failed to capture video track from canvas");
-        }
-        canvasVideoTrackRef.current = videoTrack;
+        isPublishingRef.current = true;
+        setCodecError(null);
 
-        // 2. Web Audio API capture (at most once per <video> element via WeakMap)
-        let pipeline = videoAudioMap.get(videoEl);
-        if (!pipeline) {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext: typeof AudioContext })
-              .webkitAudioContext;
-          const ctx = new AudioCtx();
-          const source = ctx.createMediaElementSource(videoEl);
-          const dest = ctx.createMediaStreamDestination();
-          source.connect(ctx.destination);
-          source.connect(dest);
-          pipeline = { ctx, source, dest };
-          videoAudioMap.set(videoEl, pipeline);
-        }
-        await pipeline.ctx.resume();
-        const audioTrack = pipeline.dest.stream.getAudioTracks()[0];
+        const activeQuality = qualityOverride ?? streamQuality;
+        const maxW = activeQuality === "540p" ? 960 : 1280;
+        const maxH = activeQuality === "540p" ? 540 : 720;
+        const maxBitrate = activeQuality === "540p" ? 900_000 : 1_500_000;
 
-        // 3. Publish to LiveKit with software-safe VP8
-        const pubs: LocalTrackPublication[] = [];
-        const videoPub = await room.localParticipant.publishTrack(videoTrack, {
-          name: LOCAL_FILE_VIDEO_NAME,
-          source: Track.Source.Unknown,
-          simulcast: false,
-          videoCodec: "vp8",
-          videoEncoding: {
-            maxBitrate: 1_500_000,
-            maxFramerate: 24,
-          },
-        });
-        pubs.push(videoPub);
+        try {
+          await stopBroadcast();
 
-        if (audioTrack) {
-          const audioPub = await room.localParticipant.publishTrack(
-            audioTrack,
+          // 1. Scale offscreen <canvas> to fit 540p or 720p with even dimensions
+          const srcW = videoEl.videoWidth || maxW;
+          const srcH = videoEl.videoHeight || maxH;
+          const scale = Math.min(1, maxW / srcW, maxH / srcH);
+          const targetW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
+          const targetH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
+
+          const canvas = document.createElement("canvas");
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx2d = canvas.getContext("2d", {
+            alpha: false,
+            desynchronized: true,
+          });
+          if (!ctx2d) {
+            throw new Error("2D canvas context unavailable");
+          }
+          canvasRef.current = canvas;
+
+          // Draw initial frame if ready
+          if (videoEl.readyState >= 2) {
+            ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+          }
+
+          // Start ~24fps draw loop
+          drawLoopActiveRef.current = true;
+          if (typeof videoEl.requestVideoFrameCallback === "function") {
+            let lastDraw = 0;
+            const step = () => {
+              if (!drawLoopActiveRef.current) return;
+              const now = performance.now();
+              if (
+                now - lastDraw >= 40 &&
+                !videoEl.paused &&
+                videoEl.readyState >= 2
+              ) {
+                ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+                lastDraw = now;
+              }
+              drawVfcIdRef.current =
+                videoEl.requestVideoFrameCallback?.(step) ?? null;
+            };
+            drawVfcIdRef.current = videoEl.requestVideoFrameCallback(step);
+          } else {
+            drawTimerRef.current = setInterval(() => {
+              if (
+                drawLoopActiveRef.current &&
+                !videoEl.paused &&
+                videoEl.readyState >= 2
+              ) {
+                ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+              }
+            }, 1000 / 24);
+          }
+
+          const canvasStream = canvas.captureStream(24);
+          const videoTrack = canvasStream.getVideoTracks()[0];
+          if (!videoTrack) {
+            throw new Error("Failed to capture video track from canvas");
+          }
+          videoTrack.contentHint = "motion";
+          canvasVideoTrackRef.current = videoTrack;
+
+          // 2. Web Audio API capture (at most once per <video> element via WeakMap)
+          let pipeline = videoAudioMap.get(videoEl);
+          if (!pipeline) {
+            const AudioCtx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext: typeof AudioContext })
+                .webkitAudioContext;
+            const ctx = new AudioCtx();
+            const source = ctx.createMediaElementSource(videoEl);
+            const dest = ctx.createMediaStreamDestination();
+            source.connect(ctx.destination);
+            source.connect(dest);
+            pipeline = { ctx, source, dest };
+            videoAudioMap.set(videoEl, pipeline);
+          }
+          await pipeline.ctx.resume();
+          const audioTrack = pipeline.dest.stream.getAudioTracks()[0];
+
+          // 3. Publish to LiveKit with software-safe VP8 & maintain-framerate
+          const pubs: LocalTrackPublication[] = [];
+          const videoPub = await room.localParticipant.publishTrack(
+            videoTrack,
             {
-              name: LOCAL_FILE_AUDIO_NAME,
+              name: LOCAL_FILE_VIDEO_NAME,
               source: Track.Source.Unknown,
-              dtx: false,
-              red: true,
+              simulcast: false,
+              videoCodec: "vp8",
+              degradationPreference: "maintain-framerate",
+              videoEncoding: {
+                maxBitrate,
+                maxFramerate: 24,
+              },
             }
           );
-          pubs.push(audioPub);
-        }
+          pubs.push(videoPub);
 
-        publishedPubsRef.current = pubs;
-        setIsBroadcasting(true);
-      } catch (err) {
-        console.warn("Failed to broadcast local file stream:", err);
-        await stopBroadcast();
-        setCodecError(
-          err instanceof Error
-            ? `Stream failed: ${err.message}`
-            : "Could not start room stream."
-        );
-      } finally {
-        isPublishingRef.current = false;
-      }
-    }, [room, objectUrl, isActiveMode, stopBroadcast]);
+          if (audioTrack) {
+            const audioPub = await room.localParticipant.publishTrack(
+              audioTrack,
+              {
+                name: LOCAL_FILE_AUDIO_NAME,
+                source: Track.Source.Unknown,
+                dtx: false,
+                red: true,
+              }
+            );
+            pubs.push(audioPub);
+          }
+
+          publishedPubsRef.current = pubs;
+          setIsBroadcasting(true);
+        } catch (err) {
+          console.warn("Failed to broadcast local file stream:", err);
+          await stopBroadcast();
+          setCodecError(
+            err instanceof Error
+              ? `Stream failed: ${err.message}`
+              : "Could not start room stream."
+          );
+        } finally {
+          isPublishingRef.current = false;
+        }
+      },
+      [room, objectUrl, isActiveMode, streamQuality, stopBroadcast]
+    );
 
     // Unpublish if host switches away from Local File mode
     useEffect(() => {
@@ -990,7 +1015,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5 lg:gap-2">
+            <div className="flex shrink-0 items-center gap-1.5">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1009,7 +1034,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                   onClick={() => fileInputRef.current?.click()}
                   title={objectUrl ? "Change File" : "Pick Movie"}
                   aria-label={objectUrl ? "Change File" : "Pick Movie"}
-                  className={`inline-flex items-center gap-1.5 rounded-xl p-1.5 text-xs transition lg:px-3 lg:py-1.5 ${
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl p-1.5 text-xs transition lg:px-3 lg:py-1.5 ${
                     objectUrl
                       ? "border border-white/10 bg-[#1A1B21] font-medium text-zinc-200 hover:bg-zinc-800"
                       : "bg-amber-500 font-semibold text-[#09090B] hover:bg-amber-400"
@@ -1029,35 +1054,57 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               {objectUrl && (
                 <>
                   {isHost && room && room.state === ConnectionState.Connected && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isBroadcasting) {
-                          void stopBroadcast();
-                        } else {
-                          void startBroadcast();
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next =
+                            streamQuality === "540p" ? "720p" : "540p";
+                          setStreamQuality(next);
+                          if (isBroadcasting) {
+                            void startBroadcast(next);
+                          }
+                        }}
+                        title={`Stream quality: ${streamQuality} (click to switch)`}
+                        className="shrink-0 rounded-lg border border-white/10 bg-[#1A1B21] px-2 py-1 text-[10px] font-semibold text-zinc-300 transition hover:bg-zinc-800"
+                      >
+                        {streamQuality}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isBroadcasting) {
+                            void stopBroadcast();
+                          } else {
+                            void startBroadcast();
+                          }
+                        }}
+                        title={
+                          isBroadcasting
+                            ? "Stop streaming to room"
+                            : "Stream local video to everyone in the room"
                         }
-                      }}
-                      title={
-                        isBroadcasting
-                          ? "Stop streaming to room"
-                          : "Stream local video to everyone in the room"
-                      }
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
-                        isBroadcasting
-                          ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                          : "bg-amber-500 text-[#09090B] hover:bg-amber-400"
-                      }`}
-                    >
-                      <Radio
-                        className={`h-3.5 w-3.5 ${
-                          isBroadcasting ? "animate-pulse text-emerald-400" : ""
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
+                          isBroadcasting
+                            ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                            : "bg-amber-500 text-[#09090B] hover:bg-amber-400"
                         }`}
-                      />
-                      <span>
-                        {isBroadcasting ? "Streaming • Stop" : "Stream to Room"}
-                      </span>
-                    </button>
+                      >
+                        <Radio
+                          className={`h-3.5 w-3.5 ${
+                            isBroadcasting
+                              ? "animate-pulse text-emerald-400"
+                              : ""
+                          }`}
+                        />
+                        <span className="hidden sm:inline">
+                          {isBroadcasting
+                            ? "Streaming • Stop"
+                            : "Stream to Room"}
+                        </span>
+                      </button>
+                    </>
                   )}
 
                   <button
@@ -1307,6 +1354,39 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               >
                 <Upload className="h-3 w-3 text-amber-400" />
                 Or load a video file yourself
+              </button>
+            </div>
+          )}
+
+          {/* True-centered Play/Pause Flash & Fullscreen Center Overlay (scoped strictly to video stage) */}
+          {objectUrl && centerFlash && !showCenterControls && (
+            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full border border-white/15 bg-[#14151A]/85 text-white shadow-2xl backdrop-blur-md">
+                {centerFlash === "play" ? (
+                  <Play className="h-6 w-6 translate-x-[1.5px] fill-current" />
+                ) : (
+                  <Pause className="h-6 w-6 fill-current" />
+                )}
+              </div>
+            </div>
+          )}
+
+          {objectUrl && showCenterControls && (
+            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCenterTogglePlay?.();
+                }}
+                aria-label={playing ? "Pause" : "Play"}
+                className="pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full border border-white/20 bg-[#14151A]/80 text-white shadow-2xl backdrop-blur-md transition hover:scale-105 hover:bg-[#1A1B21] active:scale-95"
+              >
+                {playing ? (
+                  <Pause className="h-6 w-6 fill-current" />
+                ) : (
+                  <Play className="h-6 w-6 translate-x-[1.5px] fill-current" />
+                )}
               </button>
             </div>
           )}

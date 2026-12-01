@@ -679,16 +679,30 @@ function TheaterContent({
 
   useEffect(() => {
     const handleFsChange = () => {
-      const fs = Boolean(document.fullscreenElement);
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+      };
+      const fs = Boolean(
+        document.fullscreenElement || doc.webkitFullscreenElement
+      );
       if (hideTimerRef.current) {
         clearTimeout(hideTimerRef.current);
       }
       setIsFullscreen(fs);
       setControlsVisible(!fs);
+      if (!fs) {
+        try {
+          screen.orientation?.unlock?.();
+        } catch {
+          // Ignore orientation unlock errors on unsupported browsers
+        }
+      }
     };
     document.addEventListener("fullscreenchange", handleFsChange);
+    document.addEventListener("webkitfullscreenchange", handleFsChange);
     return () => {
       document.removeEventListener("fullscreenchange", handleFsChange);
+      document.removeEventListener("webkitfullscreenchange", handleFsChange);
     };
   }, []);
 
@@ -739,10 +753,35 @@ function TheaterContent({
 
   const handleToggleFullscreen = async () => {
     try {
-      if (!document.fullscreenElement) {
-        await stageContainerRef.current?.requestFullscreen();
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+        webkitExitFullscreen?: () => Promise<void>;
+      };
+      const el = stageContainerRef.current as
+        | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> })
+        | null;
+
+      if (!document.fullscreenElement && !doc.webkitFullscreenElement) {
+        if (el?.requestFullscreen) {
+          await el.requestFullscreen();
+        } else if (el?.webkitRequestFullscreen) {
+          await el.webkitRequestFullscreen();
+        }
+        try {
+          await (
+            screen.orientation as ScreenOrientation & {
+              lock?: (orientation: string) => Promise<void>;
+            }
+          )?.lock?.("landscape");
+        } catch {
+          // Ignore orientation lock errors on desktop or unsupported browsers
+        }
       } else {
-        await document.exitFullscreen();
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
       }
     } catch {
       // Ignore fullscreen errors if blocked by browser policy
@@ -1198,7 +1237,7 @@ function TheaterContent({
 
       {/* Mobile 2-Row Header */}
       <header className="flex shrink-0 flex-col gap-2 bg-[#0E0E11] px-3 pb-2 pt-2.5 lg:hidden">
-        {/* Row 1: Glowing Amber Dot + Wordmark + Profile Button */}
+        {/* Top Row: • huss. left + Marquee Amber Invite top-right */}
         <div className="flex items-center justify-between">
           <Link
             href="/"
@@ -1212,24 +1251,28 @@ function TheaterContent({
 
           <button
             type="button"
-            onClick={() => setShowProfileModal(true)}
-            title="Edit profile & avatar"
-            aria-label="Edit profile"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#141417] px-2 py-1 text-[11px] font-medium text-zinc-200"
+            onClick={handleCopyInvite}
+            title="Copy Invite Link"
+            aria-label="Copy Invite Link"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400"
           >
-            <UserAvatar
-              name={username}
-              avatar={profile.avatar}
-              size="sm"
-              className="!h-5 !w-5 !text-[9px] ring-1 ring-amber-500/70"
-            />
-            <span className="max-w-[90px] truncate">{username}</span>
+            {copied ? (
+              <>
+                <Check className="h-3.5 w-3.5" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" />
+                <span>Invite</span>
+              </>
+            )}
           </button>
         </div>
 
-        {/* Row 2: [Room Code | Count] left + [Mode Switcher | Amber Invite] right */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
+        {/* Second Row: 3-column centered layout [Room Code | Count] | [Mode Switcher] | [Profile Avatar] */}
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+          <div className="flex items-center gap-1 justify-self-start rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
             <button
               type="button"
               onClick={() => void handleCopyRoomCode()}
@@ -1245,63 +1288,62 @@ function TheaterContent({
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <div className="flex items-center gap-0.5 rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
-              <button
-                type="button"
-                onClick={() => setStageMode("link")}
-                aria-label="Link Sync"
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                  stageMode === "link"
-                    ? "bg-white text-zinc-950"
-                    : "text-zinc-400"
-                }`}
-              >
-                <Film className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode("screen")}
-                aria-label="Screen Share"
-                className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                  stageMode === "screen"
-                    ? "bg-white text-zinc-950"
-                    : "text-zinc-400"
-                }`}
-              >
-                <Monitor className="h-3.5 w-3.5" />
-                {hasActiveScreenShare && (
-                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode("file")}
-                aria-label="Local File"
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                  stageMode === "file"
-                    ? "bg-white text-zinc-950"
-                    : "text-zinc-400"
-                }`}
-              >
-                <FileVideo className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
+          <div className="flex items-center gap-0.5 justify-self-center rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
             <button
               type="button"
-              onClick={handleCopyInvite}
-              title="Copy Invite Link"
-              aria-label="Copy Invite Link"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-zinc-950 transition hover:bg-amber-400"
+              onClick={() => setStageMode("link")}
+              aria-label="Link Sync"
+              className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                stageMode === "link"
+                  ? "bg-white text-zinc-950"
+                  : "text-zinc-400"
+              }`}
             >
-              {copied ? (
-                <Check className="h-3.5 w-3.5" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
+              <Film className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setStageMode("screen")}
+              aria-label="Screen Share"
+              className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                stageMode === "screen"
+                  ? "bg-white text-zinc-950"
+                  : "text-zinc-400"
+              }`}
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              {hasActiveScreenShare && (
+                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => setStageMode("file")}
+              aria-label="Local File"
+              className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                stageMode === "file"
+                  ? "bg-white text-zinc-950"
+                  : "text-zinc-400"
+              }`}
+            >
+              <FileVideo className="h-3.5 w-3.5" />
+            </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowProfileModal(true)}
+            title="Edit profile & avatar"
+            aria-label="Edit profile"
+            className="justify-self-end rounded-full p-0.5 transition hover:ring-2 hover:ring-amber-500/60"
+          >
+            <UserAvatar
+              name={username}
+              avatar={profile.avatar}
+              size="sm"
+              className="!h-8 !w-8 ring-2 ring-amber-500/60"
+            />
+          </button>
         </div>
       </header>
 
@@ -1372,6 +1414,14 @@ function TheaterContent({
                 username={username}
                 isHost={isHost}
                 isFullscreen={isFullscreen}
+                showCenterControls={
+                  isFullscreen && showOverlayBar && !isLinkYouTube
+                }
+                centerFlash={centerFlash}
+                onCenterTogglePlay={() => {
+                  handleTogglePlay();
+                  scheduleHideControls(isActivePlaying, 3000);
+                }}
                 onPlayingChange={setLinkPlaying}
                 onTimeUpdate={handleLinkTimeUpdate}
                 onMediaTypeChange={setIsLinkYouTube}
@@ -1407,6 +1457,12 @@ function TheaterContent({
                 isHost={isHost}
                 isActiveMode={stageMode === "file"}
                 isFullscreen={isFullscreen}
+                showCenterControls={isFullscreen && showOverlayBar && isHost}
+                centerFlash={centerFlash}
+                onCenterTogglePlay={() => {
+                  handleTogglePlay();
+                  scheduleHideControls(isActivePlaying, 3000);
+                }}
                 onPlayingChange={setFilePlaying}
                 onTimeUpdate={handleFileTimeUpdate}
               />
@@ -1430,44 +1486,6 @@ function TheaterContent({
                 </div>
               </div>
             )}
-
-            {/* Brief Center Play/Pause Flash (500ms) */}
-            {centerFlash && !(isFullscreen && showOverlayBar) && (
-              <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-full border border-white/15 bg-[#14151A]/85 text-white shadow-2xl backdrop-blur-md">
-                  {centerFlash === "play" ? (
-                    <Play className="h-6 w-6 translate-x-0.5 fill-current" />
-                  ) : (
-                    <Pause className="h-6 w-6 fill-current" />
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Fullscreen Center Play/Pause Overlay Button */}
-            {isFullscreen &&
-              showOverlayBar &&
-              stageMode !== "screen" &&
-              !(stageMode === "link" && isLinkYouTube) && (
-                <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleTogglePlay();
-                      scheduleHideControls(isActivePlaying, 3000);
-                    }}
-                    aria-label={isActivePlaying ? "Pause" : "Play"}
-                    className="pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full border border-white/20 bg-[#14151A]/80 text-white shadow-2xl backdrop-blur-md transition hover:scale-105 hover:bg-[#1A1B21] active:scale-95"
-                  >
-                    {isActivePlaying ? (
-                      <Pause className="h-6 w-6 fill-current" />
-                    ) : (
-                      <Play className="h-6 w-6 translate-x-0.5 fill-current" />
-                    )}
-                  </button>
-                </div>
-              )}
 
             {/* YouTube Mode: rely on YouTube's native fullscreen control so nothing overlaps the URL bar */}
             {stageMode === "link" && isLinkYouTube ? null : (
@@ -1514,7 +1532,7 @@ function TheaterContent({
                       {isActivePlaying ? (
                         <Pause className="h-4 w-4 fill-current" />
                       ) : (
-                        <Play className="h-4 w-4 translate-x-0.5 fill-current" />
+                        <Play className="h-4 w-4 translate-x-[1.5px] fill-current" />
                       )}
                     </button>
 
@@ -1659,7 +1677,7 @@ function TheaterContent({
                     {isActivePlaying ? (
                       <Pause className="h-4 w-4 fill-current" />
                     ) : (
-                      <Play className="h-4 w-4 translate-x-0.5 fill-current" />
+                      <Play className="h-4 w-4 translate-x-[1.5px] fill-current" />
                     )}
                   </button>
 
