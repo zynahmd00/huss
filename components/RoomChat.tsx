@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
   getSupabaseClient,
@@ -10,6 +10,7 @@ import {
 import { UserAvatar } from "@/lib/avatars";
 import {
   AlertCircle,
+  CheckCheck,
   MessageSquare,
   Reply,
   Send,
@@ -43,20 +44,39 @@ interface ReactionPayload {
   action: "toggle" | "add" | "set" | "remove";
 }
 
+interface SeenReceipt {
+  id: string;
+  name: string;
+  avatar: string;
+  lastSeenMessageId: string;
+  seenAt: number;
+}
+
+interface SeenPayload {
+  readerId: string;
+  readerName: string;
+  readerAvatar: string;
+  lastSeenMessageId: string;
+  seenAt: number;
+}
+
 interface RoomChatProps {
   roomId: string;
   username: string;
   avatar?: string;
+  isChatVisible?: boolean;
   onOnlineCountChange?: (count: number) => void;
 }
 
 const QUICK_REACTIONS = ["❤️", "😂", "😮", "🔥", "👏", "😢"] as const;
 const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_STORED_MESSAGES = 200;
+const GROUP_WINDOW_MS = 2 * 60 * 1000;
 
 interface StoredChatPayload {
   updatedAt: number;
   messages: ChatMessage[];
+  seenBy?: Record<string, SeenReceipt>;
 }
 
 function mergeChatMessages(
@@ -86,6 +106,22 @@ function mergeChatMessages(
   return Array.from(map.values())
     .sort((a, b) => a.timestamp - b.timestamp)
     .slice(-MAX_STORED_MESSAGES);
+}
+
+function mergeSeenBy(
+  existing: Record<string, SeenReceipt>,
+  incoming?: Record<string, SeenReceipt>
+): Record<string, SeenReceipt> {
+  if (!incoming) return existing;
+  const next = { ...existing };
+  for (const [id, receipt] of Object.entries(incoming)) {
+    if (!receipt?.lastSeenMessageId) continue;
+    const prev = next[id];
+    if (!prev || receipt.seenAt >= prev.seenAt) {
+      next[id] = receipt;
+    }
+  }
+  return next;
 }
 
 const EMOJI_CATEGORIES = [
@@ -151,14 +187,16 @@ function applySingleUserReaction(
   return next;
 }
 
-export default function RoomChat({
+const RoomChat = memo(function RoomChat({
   roomId,
   username,
-  avatar,
+  avatar = "preset:cinema-cat",
+  isChatVisible = true,
   onOnlineCountChange,
 }: RoomChatProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [draft, setDraft] = useState("");
+  const [seenBy, setSeenBy] = useState<Record<string, SeenReceipt>>({});
+  const [canSend, setCanSend] = useState(false);
   const [status, setStatus] = useState<
     "connected" | "connecting" | "error" | "unconfigured"
   >(() => (isSupabaseConfigured() ? "connecting" : "unconfigured"));
@@ -178,7 +216,10 @@ export default function RoomChat({
   const pickerAreaRef = useRef<HTMLDivElement | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const messagesRef = useRef<ChatMessage[]>(messages);
+  const seenByRef = useRef<Record<string, SeenReceipt>>(seenBy);
   const hasHydratedRef = useRef(false);
+  const lastSentSeenIdRef = useRef<string | null>(null);
+  const seenDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [clientId] = useState<string>(() =>
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -186,19 +227,22 @@ export default function RoomChat({
       : `${username}-${Date.now()}`
   );
 
+  // Persist messages + seenBy to localStorage after hydration
   useEffect(() => {
     messagesRef.current = messages;
+    seenByRef.current = seenBy;
     if (!hasHydratedRef.current) return;
     try {
       const payload: StoredChatPayload = {
         updatedAt: Date.now(),
         messages: messages.slice(-MAX_STORED_MESSAGES),
+        seenBy,
       };
       localStorage.setItem(`huss_chat_${roomId}`, JSON.stringify(payload));
     } catch {
       // Ignore storage quota/access errors
     }
-  }, [messages, roomId]);
+  }, [messages, seenBy, roomId]);
 
   // Load persisted per-room chat on mount (auto-expiring entries older than 24h)
   useEffect(() => {
@@ -213,6 +257,9 @@ export default function RoomChat({
             Array.isArray(parsed.messages)
           ) {
             setMessages((prev) => mergeChatMessages(parsed.messages!, prev));
+            if (parsed.seenBy) {
+              setSeenBy((prev) => mergeSeenBy(parsed.seenBy!, prev));
+            }
           } else {
             localStorage.removeItem(`huss_chat_${roomId}`);
           }
@@ -254,6 +301,59 @@ export default function RoomChat({
       document.removeEventListener("mousedown", handleOutsideClick);
     };
   }, [showEmojiPicker, activeReactionMsgId]);
+
+  // Helper to broadcast a debounced chat-seen receipt when visible
+  useEffect(() => {
+    const sendSeenIfReady = () => {
+      if (!isChatVisible || document.visibilityState !== "visible") return;
+      if (status !== "connected" || !channelRef.current) return;
+      const latest = messagesRef.current[messagesRef.current.length - 1];
+      if (!latest || latest.id === lastSentSeenIdRef.current) return;
+
+      if (seenDebounceRef.current) {
+        clearTimeout(seenDebounceRef.current);
+      }
+      seenDebounceRef.current = setTimeout(() => {
+        const currentLatest =
+          messagesRef.current[messagesRef.current.length - 1];
+        if (
+          !currentLatest ||
+          currentLatest.id === lastSentSeenIdRef.current ||
+          !channelRef.current
+        ) {
+          return;
+        }
+        lastSentSeenIdRef.current = currentLatest.id;
+        const payload: SeenPayload = {
+          readerId: clientId,
+          readerName: username,
+          readerAvatar: avatar,
+          lastSeenMessageId: currentLatest.id,
+          seenAt: Date.now(),
+        };
+        void channelRef.current.send({
+          type: "broadcast",
+          event: "chat-seen",
+          payload,
+        });
+      }, 400);
+    };
+
+    sendSeenIfReady();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        sendSeenIfReady();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (seenDebounceRef.current) {
+        clearTimeout(seenDebounceRef.current);
+      }
+    };
+  }, [isChatVisible, status, messages.length, clientId, username, avatar]);
 
   useEffect(() => {
     const supabase = getSupabaseClient();
@@ -305,29 +405,66 @@ export default function RoomChat({
           )
         );
       })
+      .on("broadcast", { event: "chat-seen" }, ({ payload }) => {
+        const data = payload as SeenPayload;
+        if (!data?.readerId || !data.lastSeenMessageId) return;
+        if (data.readerId === clientId) return;
+
+        setSeenBy((prev) => ({
+          ...prev,
+          [data.readerId]: {
+            id: data.readerId,
+            name: data.readerName || "Guest",
+            avatar: data.readerAvatar || "preset:cinema-cat",
+            lastSeenMessageId: data.lastSeenMessageId,
+            seenAt: data.seenAt || Date.now(),
+          },
+        }));
+      })
       .on("broadcast", { event: "chat-history-request" }, ({ payload }) => {
         const req = payload as { senderId?: string };
         if (!req?.senderId || req.senderId === clientId) return;
-        if (messagesRef.current.length === 0) return;
 
-        void channel.send({
-          type: "broadcast",
-          event: "chat-history-sync",
-          payload: {
-            senderId: clientId,
-            messages: messagesRef.current.slice(-50),
-          },
-        });
+        if (messagesRef.current.length > 0) {
+          void channel.send({
+            type: "broadcast",
+            event: "chat-history-sync",
+            payload: {
+              senderId: clientId,
+              messages: messagesRef.current.slice(-50),
+              seenBy: seenByRef.current,
+            },
+          });
+        }
+
+        if (lastSentSeenIdRef.current) {
+          void channel.send({
+            type: "broadcast",
+            event: "chat-seen",
+            payload: {
+              readerId: clientId,
+              readerName: username,
+              readerAvatar: avatar,
+              lastSeenMessageId: lastSentSeenIdRef.current,
+              seenAt: Date.now(),
+            } satisfies SeenPayload,
+          });
+        }
       })
       .on("broadcast", { event: "chat-history-sync" }, ({ payload }) => {
         const data = payload as {
           senderId?: string;
           messages?: ChatMessage[];
+          seenBy?: Record<string, SeenReceipt>;
         };
         if (!data?.senderId || data.senderId === clientId) return;
-        if (!Array.isArray(data.messages) || data.messages.length === 0) return;
 
-        setMessages((prev) => mergeChatMessages(prev, data.messages!));
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages((prev) => mergeChatMessages(prev, data.messages!));
+        }
+        if (data.seenBy) {
+          setSeenBy((prev) => mergeSeenBy(prev, data.seenBy));
+        }
       })
       .on("presence", { event: "sync" }, updatePresenceCount)
       .on("presence", { event: "join" }, updatePresenceCount)
@@ -364,11 +501,12 @@ export default function RoomChat({
       channelRef.current = null;
       void supabase.removeChannel(channel);
     };
-  }, [roomId, username, clientId, onOnlineCountChange]);
+  }, [roomId, username, avatar, clientId, onOnlineCountChange]);
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
-    const text = draft.trim();
+    const inputEl = inputRef.current;
+    const text = inputEl?.value.trim() ?? "";
     if (!text) return;
 
     const msg: ChatMessage = {
@@ -397,7 +535,11 @@ export default function RoomChat({
       });
     }
 
-    setDraft("");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.focus();
+    }
+    setCanSend(false);
     setReplyingTo(null);
     setShowEmojiPicker(false);
   };
@@ -448,8 +590,24 @@ export default function RoomChat({
   };
 
   const handleInsertEmoji = (emoji: string) => {
-    setDraft((prev) => `${prev}${emoji}`);
-    inputRef.current?.focus();
+    const inputEl = inputRef.current;
+    if (!inputEl) return;
+
+    const start = inputEl.selectionStart ?? inputEl.value.length;
+    const end = inputEl.selectionEnd ?? start;
+    if (typeof inputEl.setRangeText === "function") {
+      inputEl.setRangeText(emoji, start, end, "end");
+    } else {
+      const val = inputEl.value;
+      inputEl.value = `${val.slice(0, start)}${emoji}${val.slice(end)}`;
+      const nextPos = start + emoji.length;
+      inputEl.setSelectionRange(nextPos, nextPos);
+    }
+
+    if (!canSend && inputEl.value.trim().length > 0) {
+      setCanSend(true);
+    }
+    inputEl.focus();
   };
 
   const formatTime = (ts: number) =>
@@ -457,6 +615,31 @@ export default function RoomChat({
       hour: "2-digit",
       minute: "2-digit",
     });
+
+  // Compute message index lookup & latest own message ID for Seen receipts
+  const messageIndexById = new Map<string, number>();
+  let latestOwnMessageId: string | null = null;
+  for (let i = 0; i < messages.length; i++) {
+    messageIndexById.set(messages[i].id, i);
+    if (messages[i].senderId === clientId) {
+      latestOwnMessageId = messages[i].id;
+    }
+  }
+
+  const otherReaders = Object.values(seenBy).filter(
+    (r) => r.id !== clientId && messageIndexById.has(r.lastSeenMessageId)
+  );
+
+  const ownLatestIndex = latestOwnMessageId
+    ? messageIndexById.get(latestOwnMessageId) ?? -1
+    : -1;
+  const readersOfOwnLatest =
+    ownLatestIndex >= 0
+      ? otherReaders.filter(
+          (r) =>
+            (messageIndexById.get(r.lastSeenMessageId) ?? -1) >= ownLatestIndex
+        )
+      : [];
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-transparent lg:rounded-2xl lg:border lg:border-white/[0.08] lg:bg-[#121317]">
@@ -508,7 +691,7 @@ export default function RoomChat({
       )}
 
       {/* Messages List */}
-      <div className="flex-1 space-y-3 overflow-y-auto overflow-x-hidden px-3 py-3">
+      <div className="flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden px-3 py-2.5 sm:space-y-2">
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center text-center text-xs text-zinc-500">
             <p>No messages yet.</p>
@@ -517,12 +700,30 @@ export default function RoomChat({
             </p>
           </div>
         ) : (
-          messages.map((msg) => {
+          messages.map((msg, idx) => {
+            const prevMsg = idx > 0 ? messages[idx - 1] : null;
+            const isGrouped = Boolean(
+              prevMsg &&
+                !msg.replyTo &&
+                prevMsg.senderId === msg.senderId &&
+                msg.timestamp - prevMsg.timestamp < GROUP_WINDOW_MS
+            );
+
             const isSelf = msg.senderId === clientId;
             const senderDisplay = isSelf ? username : msg.sender;
-            const senderAvatar = isSelf ? (avatar ?? msg.senderAvatar) : msg.senderAvatar;
+            const senderAvatar = isSelf
+              ? avatar ?? msg.senderAvatar
+              : msg.senderAvatar;
             const reactionEntries = Object.entries(msg.reactions ?? {});
             const isHighlighted = highlightedMsgId === msg.id;
+
+            const readersHere = otherReaders.filter(
+              (r) => r.lastSeenMessageId === msg.id
+            );
+            const showOwnSeenText =
+              isSelf &&
+              msg.id === latestOwnMessageId &&
+              readersOfOwnLatest.length > 0;
 
             return (
               <div
@@ -530,34 +731,40 @@ export default function RoomChat({
                 ref={(el) => {
                   messageRefs.current[msg.id] = el;
                 }}
-                className={`group relative flex items-start gap-2.5 rounded-xl px-1 py-0.5 transition-colors duration-300 ${
-                  isHighlighted ? "bg-amber-500/10" : ""
-                }`}
+                className={`group relative flex items-start gap-2 rounded-xl px-1 transition-colors duration-300 ${
+                  isGrouped ? "pt-0" : "pt-1"
+                } ${isHighlighted ? "bg-amber-500/10" : ""}`}
               >
-                {/* Left Avatar */}
-                <UserAvatar
-                  name={senderDisplay}
-                  avatar={senderAvatar}
-                  size="sm"
-                  className="mt-0.5"
-                />
+                {/* Left Avatar (hidden on grouped follow-up messages, keep width aligned) */}
+                {isGrouped ? (
+                  <div className="w-7 shrink-0" />
+                ) : (
+                  <UserAvatar
+                    name={senderDisplay}
+                    avatar={senderAvatar}
+                    size="sm"
+                    className="mt-0.5"
+                  />
+                )}
 
                 {/* Right Content Column */}
                 <div className="min-w-0 flex-1">
-                  {/* Sender Name + Timestamp */}
-                  <div className="mb-1 flex items-baseline gap-2">
-                    <span className="text-xs font-semibold text-zinc-200">
-                      {isSelf ? `${username} (You)` : msg.sender}
-                    </span>
-                    <span className="text-[10px] text-zinc-500">
-                      {formatTime(msg.timestamp)}
-                    </span>
-                  </div>
+                  {!isGrouped && (
+                    <div className="mb-0.5 flex items-baseline gap-2">
+                      <span className="text-xs font-semibold text-zinc-200">
+                        {isSelf ? `${username} (You)` : msg.sender}
+                      </span>
+                      <span className="text-[10px] text-zinc-500">
+                        {formatTime(msg.timestamp)}
+                      </span>
+                    </div>
+                  )}
 
                   {/* Bubble + Action Buttons Row */}
                   <div className="flex max-w-full items-center gap-1.5">
                     <div
-                      className={`inline-block min-w-0 max-w-full break-words rounded-2xl px-3.5 py-2 text-sm leading-snug ${
+                      dir="ltr"
+                      className={`inline-block min-w-0 max-w-full break-words rounded-2xl px-3 py-1.5 text-sm leading-snug [unicode-bidi:plaintext] ${
                         isSelf
                           ? "border border-amber-500/40 bg-amber-500/15 text-zinc-50 shadow-[inset_0_1px_0_rgba(251,191,36,0.12)]"
                           : "border border-white/[0.08] bg-[#1B1C22] text-zinc-100"
@@ -567,7 +774,7 @@ export default function RoomChat({
                         <button
                           type="button"
                           onClick={() => handleScrollToMessage(msg.replyTo!.id)}
-                          className="mb-2 flex w-full cursor-pointer flex-col rounded-lg border-l-2 border-amber-400 bg-black/35 px-2.5 py-1.5 text-left transition-colors hover:bg-black/45"
+                          className="mb-1.5 flex w-full cursor-pointer flex-col rounded-lg border-l-2 border-amber-400 bg-black/35 px-2.5 py-1.5 text-left transition-colors hover:bg-black/45"
                         >
                           <span className="text-xs font-semibold leading-tight text-amber-400">
                             {msg.replyTo.sender}
@@ -646,7 +853,7 @@ export default function RoomChat({
 
                   {/* Reaction Pills */}
                   {reactionEntries.length > 0 && (
-                    <div className="mt-1.5 flex max-w-full flex-wrap gap-1">
+                    <div className="mt-1 flex max-w-full flex-wrap gap-1">
                       {reactionEntries.map(([emoji, users]) => {
                         const hasReacted = users.includes(username);
                         return (
@@ -670,6 +877,39 @@ export default function RoomChat({
                       })}
                     </div>
                   )}
+
+                  {/* Messenger-style Seen Read Receipts */}
+                  {(readersHere.length > 0 || showOwnSeenText) && (
+                    <div className="mt-1 flex items-center gap-1.5">
+                      {readersHere.length > 0 && (
+                        <div
+                          title={`Seen by ${readersHere
+                            .map((r) => r.name)
+                            .join(", ")}`}
+                          className="flex items-center -space-x-1"
+                        >
+                          {readersHere.slice(0, 5).map((r) => (
+                            <UserAvatar
+                              key={r.id}
+                              name={r.name}
+                              avatar={r.avatar}
+                              size="sm"
+                              className="!h-4 !w-4 !text-[7px] ring-1 ring-[#121317]"
+                            />
+                          ))}
+                        </div>
+                      )}
+                      {showOwnSeenText && (
+                        <span className="inline-flex items-center gap-1 text-[10px] text-zinc-400">
+                          <CheckCheck className="h-3 w-3 text-amber-400" />
+                          <span>
+                            Seen by{" "}
+                            {readersOfOwnLatest.map((r) => r.name).join(", ")}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -678,12 +918,11 @@ export default function RoomChat({
         <div ref={bottomRef} />
       </div>
 
-      {/* Bottom Input Area (Reply Preview + Emoji Picker + Form) */}
+      {/* Bottom Input Area (Reply Preview + Emoji Picker + Uncontrolled Form) */}
       <div ref={pickerAreaRef} className="relative shrink-0">
         {/* Emoji Picker Popover */}
         {showEmojiPicker && (
           <div className="absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] shadow-2xl">
-            {/* Category Tabs */}
             <div className="flex border-b border-white/[0.08] bg-[#121317] p-1">
               {EMOJI_CATEGORIES.map((cat, idx) => (
                 <button
@@ -702,7 +941,6 @@ export default function RoomChat({
               ))}
             </div>
 
-            {/* Emoji Grid */}
             <div className="grid grid-cols-8 gap-1 p-2">
               {EMOJI_CATEGORIES[emojiCategory].emojis.map((emoji) => (
                 <button
@@ -738,8 +976,8 @@ export default function RoomChat({
           </div>
         )}
 
-        {/* Rounded Dark Pill Composer + Full-Brightness Amber Send */}
-        <div className="border-t border-white/[0.08] p-2.5">
+        {/* Uncontrolled Dark Pill Composer + Full-Brightness Amber Send */}
+        <div className="border-t border-white/[0.08] p-2 sm:p-2.5">
           <form onSubmit={handleSend} className="flex items-center gap-2">
             <div className="flex min-w-0 flex-1 items-center gap-1 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-1.5 py-1">
               <button
@@ -758,9 +996,16 @@ export default function RoomChat({
               <input
                 ref={inputRef}
                 type="text"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                defaultValue=""
+                dir="ltr"
+                autoComplete="off"
                 maxLength={500}
+                onChange={(e) => {
+                  const hasText = e.currentTarget.value.trim().length > 0;
+                  if (hasText !== canSend) {
+                    setCanSend(hasText);
+                  }
+                }}
                 placeholder="Send a message..."
                 className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-zinc-100 placeholder-zinc-500 outline-none"
               />
@@ -777,4 +1022,6 @@ export default function RoomChat({
       </div>
     </div>
   );
-}
+});
+
+export default RoomChat;

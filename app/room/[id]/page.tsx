@@ -35,6 +35,8 @@ import {
   AlertTriangle,
   AudioLines,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   FileVideo,
   Film,
@@ -516,13 +518,13 @@ function MediaControlBar({
         </div>
       )}
 
-      <div className="grid grid-cols-4 gap-2 px-3 py-2.5 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-2 lg:p-0">
+      <div className="grid grid-cols-4 gap-2 px-3 py-1.5 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-2 lg:p-0">
         <button
           type="button"
           onClick={() => void toggleMic()}
           disabled={pendingAction === "mic"}
           aria-label={isMicrophoneEnabled ? "Mute microphone" : "Unmute microphone"}
-          className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+          className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
             isMicrophoneEnabled
               ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
               : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
@@ -543,7 +545,7 @@ function MediaControlBar({
           onClick={() => void toggleCamera()}
           disabled={pendingAction === "camera"}
           aria-label={isCameraEnabled ? "Turn camera off" : "Turn camera on"}
-          className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+          className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
             isCameraEnabled
               ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
               : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
@@ -564,7 +566,7 @@ function MediaControlBar({
           onClick={() => void toggleScreenShare()}
           disabled={pendingAction === "screen"}
           aria-label={isScreenShareEnabled ? "Stop screen share" : "Share screen"}
-          className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+          className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
             isScreenShareEnabled
               ? "border-amber-500/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
               : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
@@ -595,7 +597,7 @@ function MediaControlBar({
           type="button"
           onClick={() => void handleLeaveRoom()}
           aria-label="Leave room"
-          className="flex h-10 items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#18191F] text-xs font-medium text-red-300 transition hover:border-red-500/30 hover:bg-red-500/15 active:scale-[0.98] lg:h-auto lg:border-red-500/30 lg:bg-red-500/15 lg:px-3.5 lg:py-2"
+          className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#18191F] text-xs font-medium text-red-300 transition hover:border-red-500/30 hover:bg-red-500/15 active:scale-[0.98] lg:h-auto lg:border-red-500/30 lg:bg-red-500/15 lg:px-3.5 lg:py-2"
         >
           <PhoneOff className="h-4 w-4 text-red-400" />
           <span className="hidden lg:inline">Leave</span>
@@ -626,6 +628,8 @@ function TheaterContent({
   const [isTheaterMode, setIsTheaterMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
+  const [isChatExpanded, setIsChatExpanded] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -676,6 +680,14 @@ function TheaterContent({
   useEffect(() => {
     stageModeRef.current = stageMode;
   }, [stageMode]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const update = () => setIsDesktop(mq.matches);
+    queueMicrotask(update);
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -1236,7 +1248,7 @@ function TheaterContent({
       </header>
 
       {/* Mobile 2-Row Header */}
-      <header className="flex shrink-0 flex-col gap-2 bg-[#0E0E11] px-3 pb-2 pt-2.5 lg:hidden">
+      <header className="flex shrink-0 flex-col gap-1.5 bg-[#0E0E11] px-3 pb-1.5 pt-2 lg:hidden">
         {/* Top Row: • huss. left + Marquee Amber Invite top-right */}
         <div className="flex items-center justify-between">
           <Link
@@ -1394,9 +1406,11 @@ function TheaterContent({
               onMouseMove={handleStageActivity}
               onMouseEnter={handleStageActivity}
               onClick={handleStageClick}
-              className={`relative overflow-hidden bg-[#050507] ${
+              className={`relative overflow-hidden bg-[#050507] transition-all duration-200 ${
                 isFullscreen
                   ? `h-full w-full ${!controlsVisible ? "cursor-none" : ""}`
+                  : isChatExpanded
+                  ? "max-h-[140px] w-full lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
                   : "h-auto w-full lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
               }`}
             >
@@ -1664,7 +1678,7 @@ function TheaterContent({
 
           {/* Mobile Docked Video Controls (directly below video, above MediaControlBar) */}
           {!(stageMode === "link" && isLinkYouTube) && (
-            <div className="flex w-full shrink-0 items-center gap-2 border-y border-white/[0.06] bg-[#141418] px-3 py-2.5 lg:hidden">
+            <div className="flex w-full shrink-0 items-center gap-2 border-y border-white/[0.06] bg-[#141418] px-3 py-1.5 lg:hidden">
               {stageMode !== "screen" ? (
                 <>
                   <button
@@ -1785,8 +1799,12 @@ function TheaterContent({
             </div>
           )}
 
-          {/* Bottom Media Control Bar */}
-          <div className="shrink-0 bg-[#0B0A09] lg:mt-3 lg:rounded-2xl lg:border lg:border-white/[0.08] lg:bg-[#121317] lg:px-4 lg:py-2">
+          {/* Bottom Media Control Bar (hidden on mobile when chat sheet is expanded) */}
+          <div
+            className={`shrink-0 bg-[#0B0A09] lg:mt-3 lg:block lg:rounded-2xl lg:border lg:border-white/[0.08] lg:bg-[#121317] lg:px-4 lg:py-2 ${
+              isChatExpanded ? "hidden" : "block"
+            }`}
+          >
             {hasLiveKit ? (
               <MediaControlBar
                 onLeave={onLeave}
@@ -1818,8 +1836,21 @@ function TheaterContent({
               : "lg:w-1/4 lg:min-w-[300px]"
           }`}
         >
-          {/* Mobile Sheet Grabber Bar */}
-          <div className="mx-auto mb-1 mt-2 h-1 w-10 shrink-0 rounded-full bg-white/15 lg:hidden" />
+          {/* Interactive Mobile Sheet Expand / Collapse Handle */}
+          <button
+            type="button"
+            onClick={() => setIsChatExpanded((prev) => !prev)}
+            aria-label={isChatExpanded ? "Collapse chat" : "Expand chat"}
+            title={isChatExpanded ? "Collapse chat" : "Expand chat"}
+            className="mx-auto flex w-full shrink-0 items-center justify-center gap-1.5 py-1.5 text-zinc-500 transition hover:text-zinc-300 lg:hidden"
+          >
+            <span className="h-1 w-10 rounded-full bg-white/20" />
+            {isChatExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 text-amber-400" />
+            ) : (
+              <ChevronUp className="h-3.5 w-3.5" />
+            )}
+          </button>
 
           {/* Mobile Underline Tab Bar (< lg) */}
           <div className="flex shrink-0 border-b border-white/[0.08] px-3 lg:hidden">
@@ -1904,6 +1935,7 @@ function TheaterContent({
               roomId={roomId}
               username={username}
               avatar={profile.avatar}
+              isChatVisible={isDesktop || mobileTab === "chat"}
               onOnlineCountChange={onOnlineCountChange}
             />
           </div>

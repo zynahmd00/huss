@@ -1074,7 +1074,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       >
         {/* Top Toolbar (hidden in fullscreen) */}
         {!isFullscreen && (
-          <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-2.5 py-1.5 lg:px-4 lg:py-2">
+          <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-2.5 py-1 text-xs lg:px-4 lg:py-2">
             <div className="flex min-w-0 flex-1 items-center gap-1.5 lg:gap-2">
               <FileVideo className="h-4 w-4 shrink-0 text-amber-500" />
               <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
