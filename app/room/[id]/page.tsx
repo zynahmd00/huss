@@ -26,6 +26,8 @@ import {
   MediaDeviceFailure,
   Participant,
   RemoteAudioTrack,
+  Room,
+  RoomEvent,
   Track,
   VideoPresets,
 } from "livekit-client";
@@ -350,44 +352,19 @@ function ScreenShareAudioController({
   return null;
 }
 
-function LocalFileStreamWatcher({
-  onLocalFileStreamActiveChange,
+function LiveKitRoomBridge({
+  onRoomChange,
 }: {
-  onLocalFileStreamActiveChange: (active: boolean) => void;
+  onRoomChange: (room: Room | null) => void;
 }) {
-  const room = useRoomContext();
-  const lastHandledSidRef = useRef<string | null>(null);
-  const onActiveChangeRef = useRef(onLocalFileStreamActiveChange);
-  useEffect(() => {
-    onActiveChangeRef.current = onLocalFileStreamActiveChange;
-  }, [onLocalFileStreamActiveChange]);
-
-  const unknownTracks = useTracks(
-    [{ source: Track.Source.Unknown, withPlaceholder: false }],
-    { onlySubscribed: false }
-  );
-
-  const remoteLocalVideo = unknownTracks.find(
-    (t) =>
-      isTrackReference(t) &&
-      t.participant.identity !== room.localParticipant.identity &&
-      t.publication.trackName === "local-file-video"
-  );
-
-  const trackSid =
-    remoteLocalVideo && isTrackReference(remoteLocalVideo)
-      ? remoteLocalVideo.publication.trackSid ?? null
-      : null;
+  const room = useMaybeRoomContext();
 
   useEffect(() => {
-    if (trackSid && trackSid !== lastHandledSidRef.current) {
-      lastHandledSidRef.current = trackSid;
-      onActiveChangeRef.current(true);
-    } else if (!trackSid && lastHandledSidRef.current !== null) {
-      lastHandledSidRef.current = null;
-      onActiveChangeRef.current(false);
-    }
-  }, [trackSid]);
+    onRoomChange(room ?? null);
+    return () => {
+      onRoomChange(null);
+    };
+  }, [room, onRoomChange]);
 
   return null;
 }
@@ -642,6 +619,7 @@ function TheaterContent({
 }: TheaterContentProps) {
   const maybeRoom = useMaybeRoomContext();
   const username = profile.displayName;
+  const [livekitRoom, setLivekitRoom] = useState<Room | null>(null);
 
   const [stageMode, setStageMode] = useState<StageMode>("link");
   const [hasActiveScreenShare, setHasActiveScreenShare] = useState(false);
@@ -676,7 +654,7 @@ function TheaterContent({
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stageModeRef = useRef<StageMode>(stageMode);
   const prevScreenActiveRef = useRef(false);
-  const prevLocalFileActiveRef = useRef(false);
+  const lastHandledLocalFileSidRef = useRef<string | null>(null);
   const linkTimeRef = useRef(linkTime);
   const fileTimeRef = useRef(fileTime);
 
@@ -788,12 +766,49 @@ function TheaterContent({
     []
   );
 
-  const handleLocalFileStreamChange = useCallback((active: boolean) => {
-    if (!prevLocalFileActiveRef.current && active) {
-      setStageMode("file");
+  // Safely watch livekitRoom for incoming remote local-file-video tracks
+  useEffect(() => {
+    if (!livekitRoom) {
+      lastHandledLocalFileSidRef.current = null;
+      return;
     }
-    prevLocalFileActiveRef.current = active;
-  }, []);
+
+    const checkRemoteLocalFile = () => {
+      let foundSid: string | null = null;
+      for (const p of livekitRoom.remoteParticipants.values()) {
+        for (const pub of p.trackPublications.values()) {
+          if (pub.trackName === "local-file-video" && pub.trackSid) {
+            foundSid = pub.trackSid;
+            break;
+          }
+        }
+        if (foundSid) break;
+      }
+
+      if (foundSid && foundSid !== lastHandledLocalFileSidRef.current) {
+        lastHandledLocalFileSidRef.current = foundSid;
+        setStageMode("file");
+      } else if (!foundSid && lastHandledLocalFileSidRef.current !== null) {
+        lastHandledLocalFileSidRef.current = null;
+      }
+    };
+
+    checkRemoteLocalFile();
+
+    livekitRoom.on(RoomEvent.TrackSubscribed, checkRemoteLocalFile);
+    livekitRoom.on(RoomEvent.TrackUnsubscribed, checkRemoteLocalFile);
+    livekitRoom.on(RoomEvent.TrackPublished, checkRemoteLocalFile);
+    livekitRoom.on(RoomEvent.TrackUnpublished, checkRemoteLocalFile);
+    livekitRoom.on(RoomEvent.ParticipantDisconnected, checkRemoteLocalFile);
+
+    return () => {
+      livekitRoom.off(RoomEvent.TrackSubscribed, checkRemoteLocalFile);
+      livekitRoom.off(RoomEvent.TrackUnsubscribed, checkRemoteLocalFile);
+      livekitRoom.off(RoomEvent.TrackPublished, checkRemoteLocalFile);
+      livekitRoom.off(RoomEvent.TrackUnpublished, checkRemoteLocalFile);
+      livekitRoom.off(RoomEvent.ParticipantDisconnected, checkRemoteLocalFile);
+    };
+  }, [livekitRoom]);
 
   const handleCopyInvite = async () => {
     try {
@@ -1024,11 +1039,9 @@ function TheaterContent({
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#0B0A09] text-zinc-100">
       {hasLiveKit && (
         <>
+          <LiveKitRoomBridge onRoomChange={setLivekitRoom} />
           <RoomAudioRenderer />
           <ScreenShareWatcher onScreenStateChange={handleScreenStateChange} />
-          <LocalFileStreamWatcher
-            onLocalFileStreamActiveChange={handleLocalFileStreamChange}
-          />
           <ScreenShareAudioController volume={volume} muted={muted} />
         </>
       )}
@@ -1381,6 +1394,7 @@ function TheaterContent({
                 ref={filePlayerRef}
                 roomId={roomId}
                 username={username}
+                room={livekitRoom}
                 isHost={isHost}
                 isActiveMode={stageMode === "file"}
                 isFullscreen={isFullscreen}

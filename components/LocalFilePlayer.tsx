@@ -10,14 +10,12 @@ import {
 } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
-  isTrackReference,
-  useMaybeRoomContext,
-  useTracks,
-} from "@livekit/components-react";
-import {
   ConnectionState,
   LocalTrackPublication,
   RemoteAudioTrack,
+  RemoteTrack,
+  Room,
+  RoomEvent,
   Track,
 } from "livekit-client";
 import {
@@ -55,6 +53,7 @@ interface FileSyncPayload {
 interface LocalFilePlayerProps {
   roomId: string;
   username: string;
+  room?: Room | null;
   isHost?: boolean;
   isActiveMode?: boolean;
   isFullscreen?: boolean;
@@ -136,6 +135,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     {
       roomId,
       username,
+      room = null,
       isHost = false,
       isActiveMode = true,
       isFullscreen = false,
@@ -144,7 +144,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     },
     ref
   ) {
-    const room = useMaybeRoomContext();
     const videoRef = useRef<WebKitVideoElement | null>(null);
     const guestVideoRef = useRef<HTMLVideoElement | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -191,46 +190,95 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       onTimeUpdateRef.current = onTimeUpdate;
     }, [onTimeUpdate]);
 
-    // Subscribe to remote LiveKit local-file-video & local-file-audio tracks
-    const unknownTracks = useTracks(
-      [{ source: Track.Source.Unknown, withPlaceholder: false }],
-      { onlySubscribed: true }
-    );
+    const [remoteStreamState, setRemoteStreamState] = useState<{
+      videoSid: string | null;
+      audioSid: string | null;
+      streamerName: string;
+    }>({ videoSid: null, audioSid: null, streamerName: "Host" });
 
-    const remoteVideoTrackRef = unknownTracks.find(
-      (t) =>
-        isTrackReference(t) &&
-        !t.participant.isLocal &&
-        t.publication.trackName === LOCAL_FILE_VIDEO_NAME
-    );
+    const remoteVideoTrackObjRef = useRef<RemoteTrack | null>(null);
+    const remoteAudioTrackObjRef = useRef<RemoteAudioTrack | null>(null);
 
-    const remoteAudioTrackRef = unknownTracks.find(
-      (t) =>
-        isTrackReference(t) &&
-        !t.participant.isLocal &&
-        t.publication.trackName === LOCAL_FILE_AUDIO_NAME
-    );
-
-    const remoteVideoSid =
-      remoteVideoTrackRef && isTrackReference(remoteVideoTrackRef)
-        ? remoteVideoTrackRef.publication.trackSid ?? null
-        : null;
-
-    const remoteAudioSid =
-      remoteAudioTrackRef && isTrackReference(remoteAudioTrackRef)
-        ? remoteAudioTrackRef.publication.trackSid ?? null
-        : null;
-
-    const remoteVideoTrackObjRef = useRef(remoteVideoTrackRef);
+    // Scan room.remoteParticipants safely for local-file-video & local-file-audio
     useEffect(() => {
-      remoteVideoTrackObjRef.current = remoteVideoTrackRef;
-    }, [remoteVideoTrackRef]);
+      if (!room) {
+        remoteVideoTrackObjRef.current = null;
+        remoteAudioTrackObjRef.current = null;
+        queueMicrotask(() => {
+          setRemoteStreamState({
+            videoSid: null,
+            audioSid: null,
+            streamerName: "Host",
+          });
+        });
+        return;
+      }
 
-    const remoteAudioTrackObjRef = useRef(remoteAudioTrackRef);
-    useEffect(() => {
-      remoteAudioTrackObjRef.current = remoteAudioTrackRef;
-    }, [remoteAudioTrackRef]);
+      const scanRemoteTracks = () => {
+        let foundVideo: RemoteTrack | null = null;
+        let foundVideoSid: string | null = null;
+        let foundAudio: RemoteAudioTrack | null = null;
+        let foundAudioSid: string | null = null;
+        let streamerName = "Host";
 
+        for (const p of room.remoteParticipants.values()) {
+          for (const pub of p.trackPublications.values()) {
+            if (
+              pub.trackName === LOCAL_FILE_VIDEO_NAME &&
+              pub.isSubscribed &&
+              pub.track
+            ) {
+              foundVideo = pub.track;
+              foundVideoSid = pub.trackSid;
+              streamerName = p.name || p.identity || "Host";
+            } else if (
+              pub.trackName === LOCAL_FILE_AUDIO_NAME &&
+              pub.isSubscribed &&
+              pub.track instanceof RemoteAudioTrack
+            ) {
+              foundAudio = pub.track;
+              foundAudioSid = pub.trackSid;
+            }
+          }
+        }
+
+        remoteVideoTrackObjRef.current = foundVideo;
+        remoteAudioTrackObjRef.current = foundAudio;
+        setRemoteStreamState((prev) => {
+          if (
+            prev.videoSid === foundVideoSid &&
+            prev.audioSid === foundAudioSid &&
+            prev.streamerName === streamerName
+          ) {
+            return prev;
+          }
+          return {
+            videoSid: foundVideoSid,
+            audioSid: foundAudioSid,
+            streamerName,
+          };
+        });
+      };
+
+      queueMicrotask(scanRemoteTracks);
+
+      room.on(RoomEvent.TrackSubscribed, scanRemoteTracks);
+      room.on(RoomEvent.TrackUnsubscribed, scanRemoteTracks);
+      room.on(RoomEvent.TrackPublished, scanRemoteTracks);
+      room.on(RoomEvent.TrackUnpublished, scanRemoteTracks);
+      room.on(RoomEvent.ParticipantDisconnected, scanRemoteTracks);
+
+      return () => {
+        room.off(RoomEvent.TrackSubscribed, scanRemoteTracks);
+        room.off(RoomEvent.TrackUnsubscribed, scanRemoteTracks);
+        room.off(RoomEvent.TrackPublished, scanRemoteTracks);
+        room.off(RoomEvent.TrackUnpublished, scanRemoteTracks);
+        room.off(RoomEvent.ParticipantDisconnected, scanRemoteTracks);
+      };
+    }, [room]);
+
+    const remoteVideoSid = remoteStreamState.videoSid;
+    const remoteAudioSid = remoteStreamState.audioSid;
     const isReceivingStream = Boolean(!objectUrl && remoteVideoSid);
 
     useEffect(() => {
@@ -240,35 +288,19 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
     // Sync guest volume & mute to remote local-file-audio track (keyed strictly on primitive SID)
     useEffect(() => {
-      const audioRef = remoteAudioTrackObjRef.current;
-      if (
-        remoteAudioSid &&
-        audioRef &&
-        isTrackReference(audioRef) &&
-        audioRef.publication.track instanceof RemoteAudioTrack
-      ) {
-        audioRef.publication.track.setVolume(
-          mutedRef.current ? 0 : volumeRef.current
-        );
+      const audioTrack = remoteAudioTrackObjRef.current;
+      if (remoteAudioSid && audioTrack) {
+        audioTrack.setVolume(mutedRef.current ? 0 : volumeRef.current);
       }
     }, [remoteAudioSid]);
 
     // Attach remote local-file-video track strictly when primitive remoteVideoSid changes
     useEffect(() => {
       const videoEl = guestVideoRef.current;
-      const trackRef = remoteVideoTrackObjRef.current;
-      if (
-        !isReceivingStream ||
-        !remoteVideoSid ||
-        !videoEl ||
-        !trackRef ||
-        !isTrackReference(trackRef)
-      ) {
+      const track = remoteVideoTrackObjRef.current;
+      if (!isReceivingStream || !remoteVideoSid || !videoEl || !track) {
         return;
       }
-
-      const track = trackRef.publication.track;
-      if (!track) return;
 
       track.attach(videoEl);
       const tryPlay = async () => {
@@ -455,15 +487,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (videoRef.current) {
             videoRef.current.volume = clamped;
           }
-          const audioRef = remoteAudioTrackObjRef.current;
-          if (
-            audioRef &&
-            isTrackReference(audioRef) &&
-            audioRef.publication.track instanceof RemoteAudioTrack
-          ) {
-            audioRef.publication.track.setVolume(
-              mutedRef.current ? 0 : clamped
-            );
+          const audioTrack = remoteAudioTrackObjRef.current;
+          if (audioTrack) {
+            audioTrack.setVolume(mutedRef.current ? 0 : clamped);
           }
         },
         setMuted: (muted: boolean) => {
@@ -471,15 +497,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (videoRef.current) {
             videoRef.current.muted = muted;
           }
-          const audioRef = remoteAudioTrackObjRef.current;
-          if (
-            audioRef &&
-            isTrackReference(audioRef) &&
-            audioRef.publication.track instanceof RemoteAudioTrack
-          ) {
-            audioRef.publication.track.setVolume(
-              muted ? 0 : volumeRef.current
-            );
+          const audioTrack = remoteAudioTrackObjRef.current;
+          if (audioTrack) {
+            audioTrack.setVolume(muted ? 0 : volumeRef.current);
           }
         },
       }),
@@ -821,11 +841,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       }
     };
 
-    const streamerName =
-      remoteVideoTrackRef && isTrackReference(remoteVideoTrackRef)
-        ? remoteVideoTrackRef.participant.name ||
-          remoteVideoTrackRef.participant.identity
-        : "Host";
+    const streamerName = remoteStreamState.streamerName;
 
     return (
       <div
