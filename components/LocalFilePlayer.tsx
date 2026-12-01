@@ -31,6 +31,7 @@ import {
   Info,
   Loader2,
   Pause,
+  PictureInPicture2,
   Play,
   Radio,
   RefreshCw,
@@ -69,6 +70,17 @@ interface LocalFilePlayerProps {
 interface WebKitVideoElement extends HTMLVideoElement {
   webkitAudioDecodedByteCount?: number;
 }
+
+type StreamQuality = "480p" | "540p" | "720p";
+
+const QUALITY_CONFIG: Record<
+  StreamQuality,
+  { maxW: number; maxH: number; maxBitrate: number }
+> = {
+  "480p": { maxW: 854, maxH: 480, maxBitrate: 800_000 },
+  "540p": { maxW: 960, maxH: 540, maxBitrate: 1_200_000 },
+  "720p": { maxW: 1280, maxH: 720, maxBitrate: 2_000_000 },
+};
 
 interface VideoAudioPipeline {
   ctx: AudioContext;
@@ -168,9 +180,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const publishedPubsRef = useRef<LocalTrackPublication[]>([]);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const canvasVideoTrackRef = useRef<MediaStreamTrack | null>(null);
-    const drawLoopActiveRef = useRef(false);
-    const drawTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-    const drawVfcIdRef = useRef<number | null>(null);
+    const workerRef = useRef<Worker | null>(null);
+    const workerUrlRef = useRef<string | null>(null);
+    const lastDrawnTimeRef = useRef<number>(-1);
     const isPublishingRef = useRef(false);
 
     const [clientId] = useState<string>(() =>
@@ -184,7 +196,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [isDragging, setIsDragging] = useState(false);
     const [playing, setPlaying] = useState(false);
     const [isBroadcasting, setIsBroadcasting] = useState(false);
-    const [streamQuality, setStreamQuality] = useState<"540p" | "720p">("540p");
+    const [isPipActive, setIsPipActive] = useState(false);
+    const [streamQuality, setStreamQuality] = useState<StreamQuality>("540p");
     const [autoplayBlocked, setAutoplayBlocked] = useState(false);
     const [isTranscoding, setIsTranscoding] = useState(false);
     const [audioFixProgress, setAudioFixProgress] = useState(0);
@@ -369,20 +382,57 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       return () => clearInterval(interval);
     }, [isReceivingStream, playing]);
 
-    const stopDrawLoop = useCallback(() => {
-      drawLoopActiveRef.current = false;
-      if (drawTimerRef.current) {
-        clearInterval(drawTimerRef.current);
-        drawTimerRef.current = null;
-      }
-      if (drawVfcIdRef.current !== null && videoRef.current?.cancelVideoFrameCallback) {
-        try {
-          videoRef.current.cancelVideoFrameCallback(drawVfcIdRef.current);
-        } catch {
-          // Ignore cancel errors
+    // Guest return-to-tab auto-resume (prevents frozen video after switching apps/tabs on Android)
+    useEffect(() => {
+      if (!isReceivingStream) return;
+
+      const handleVisibility = () => {
+        if (document.hidden) return;
+        const videoEl = guestVideoRef.current;
+        if (videoEl) {
+          videoEl.play().catch(() => setAutoplayBlocked(true));
         }
-        drawVfcIdRef.current = null;
+        if (room) {
+          room.startAudio().catch(() => {});
+        }
+      };
+
+      document.addEventListener("visibilitychange", handleVisibility);
+      return () => {
+        document.removeEventListener("visibilitychange", handleVisibility);
+      };
+    }, [isReceivingStream, room]);
+
+    // Track Picture-in-Picture state on host <video>
+    useEffect(() => {
+      const videoEl = videoRef.current;
+      if (!videoEl) return;
+
+      const onEnterPip = () => setIsPipActive(true);
+      const onLeavePip = () => setIsPipActive(false);
+      videoEl.addEventListener("enterpictureinpicture", onEnterPip);
+      videoEl.addEventListener("leavepictureinpicture", onLeavePip);
+      return () => {
+        videoEl.removeEventListener("enterpictureinpicture", onEnterPip);
+        videoEl.removeEventListener("leavepictureinpicture", onLeavePip);
+      };
+    }, [objectUrl]);
+
+    const stopDrawLoop = useCallback(() => {
+      if (workerRef.current) {
+        try {
+          workerRef.current.postMessage("stop");
+          workerRef.current.terminate();
+        } catch {
+          // Ignore worker terminate errors
+        }
+        workerRef.current = null;
       }
+      if (workerUrlRef.current) {
+        URL.revokeObjectURL(workerUrlRef.current);
+        workerUrlRef.current = null;
+      }
+      lastDrawnTimeRef.current = -1;
     }, []);
 
     // Stop draw loop, unpublish LiveKit tracks, stop canvas video track, release canvas
@@ -437,9 +487,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       setIsBroadcasting(false);
     }, [room, stopDrawLoop]);
 
-    // Crash-safe 540p/720p <canvas> + Web Audio API + VP8 broadcast (triggered by user click)
+    // Crash-safe 480p/540p/720p <canvas> + Web Worker frame pacer + Web Audio API + VP8
     const startBroadcast = useCallback(
-      async (qualityOverride?: "540p" | "720p") => {
+      async (qualityOverride?: StreamQuality) => {
         if (
           !room ||
           room.state !== ConnectionState.Connected ||
@@ -461,14 +511,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         setCodecError(null);
 
         const activeQuality = qualityOverride ?? streamQuality;
-        const maxW = activeQuality === "540p" ? 960 : 1280;
-        const maxH = activeQuality === "540p" ? 540 : 720;
-        const maxBitrate = activeQuality === "540p" ? 900_000 : 1_500_000;
+        const { maxW, maxH, maxBitrate } = QUALITY_CONFIG[activeQuality];
 
         try {
           await stopBroadcast();
 
-          // 1. Scale offscreen <canvas> to fit 540p or 720p with even dimensions
+          // 1. Scale offscreen <canvas> to fit target resolution with even dimensions
           const srcW = videoEl.videoWidth || maxW;
           const srcH = videoEl.videoHeight || maxH;
           const scale = Math.min(1, maxW / srcW, maxH / srcH);
@@ -487,49 +535,64 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           }
           canvasRef.current = canvas;
 
-          // Draw initial frame if ready
-          if (videoEl.readyState >= 2) {
-            ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+          // Capture with captureStream(0) + manual requestFrame() if supported, else captureStream(30)
+          let canvasStream = canvas.captureStream(0);
+          let videoTrack = canvasStream.getVideoTracks()[0] as
+            | (MediaStreamTrack & { requestFrame?: () => void })
+            | undefined;
+
+          if (!videoTrack || typeof videoTrack.requestFrame !== "function") {
+            videoTrack?.stop();
+            canvasStream = canvas.captureStream(30);
+            videoTrack = canvasStream.getVideoTracks()[0];
           }
 
-          // Start ~24fps draw loop
-          drawLoopActiveRef.current = true;
-          if (typeof videoEl.requestVideoFrameCallback === "function") {
-            let lastDraw = 0;
-            const step = () => {
-              if (!drawLoopActiveRef.current) return;
-              const now = performance.now();
-              if (
-                now - lastDraw >= 40 &&
-                !videoEl.paused &&
-                videoEl.readyState >= 2
-              ) {
-                ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
-                lastDraw = now;
-              }
-              drawVfcIdRef.current =
-                videoEl.requestVideoFrameCallback?.(step) ?? null;
-            };
-            drawVfcIdRef.current = videoEl.requestVideoFrameCallback(step);
-          } else {
-            drawTimerRef.current = setInterval(() => {
-              if (
-                drawLoopActiveRef.current &&
-                !videoEl.paused &&
-                videoEl.readyState >= 2
-              ) {
-                ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
-              }
-            }, 1000 / 24);
-          }
-
-          const canvasStream = canvas.captureStream(24);
-          const videoTrack = canvasStream.getVideoTracks()[0];
           if (!videoTrack) {
             throw new Error("Failed to capture video track from canvas");
           }
           videoTrack.contentHint = "motion";
           canvasVideoTrackRef.current = videoTrack;
+
+          // Draw initial frame if ready
+          if (videoEl.readyState >= 2) {
+            ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+            lastDrawnTimeRef.current = videoEl.currentTime;
+            videoTrack.requestFrame?.();
+          }
+
+          // Start 30fps inline Web Worker frame pacer (resistant to background-tab timer throttling)
+          const workerCode = `
+            let timer = null;
+            self.onmessage = (e) => {
+              if (e.data === "start") {
+                if (timer) clearInterval(timer);
+                timer = setInterval(() => self.postMessage("tick"), 1000 / 30);
+              } else if (e.data === "stop") {
+                if (timer) { clearInterval(timer); timer = null; }
+              }
+            };
+          `;
+          const workerBlob = new Blob([workerCode], {
+            type: "application/javascript",
+          });
+          const workerUrl = URL.createObjectURL(workerBlob);
+          const worker = new Worker(workerUrl);
+          workerRef.current = worker;
+          workerUrlRef.current = workerUrl;
+
+          const activeTrack = videoTrack;
+          worker.onmessage = () => {
+            if (
+              !videoEl.paused &&
+              videoEl.readyState >= 2 &&
+              videoEl.currentTime !== lastDrawnTimeRef.current
+            ) {
+              ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+              lastDrawnTimeRef.current = videoEl.currentTime;
+              activeTrack.requestFrame?.();
+            }
+          };
+          worker.postMessage("start");
 
           // 2. Web Audio API capture (at most once per <video> element via WeakMap)
           let pipeline = videoAudioMap.get(videoEl);
@@ -561,7 +624,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               degradationPreference: "maintain-framerate",
               videoEncoding: {
                 maxBitrate,
-                maxFramerate: 24,
+                maxFramerate: 30,
               },
             }
           );
@@ -987,6 +1050,20 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       }
     };
 
+    const handleTogglePip = async () => {
+      const videoEl = videoRef.current;
+      if (!videoEl) return;
+      try {
+        if (document.pictureInPictureElement) {
+          await document.exitPictureInPicture();
+        } else if (document.pictureInPictureEnabled) {
+          await videoEl.requestPictureInPicture();
+        }
+      } catch {
+        // Ignore PiP errors if browser blocks or video isn't ready
+      }
+    };
+
     const streamerName = remoteStreamState.streamerName;
 
     return (
@@ -1058,14 +1135,21 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                       <button
                         type="button"
                         onClick={() => {
+                          const order: StreamQuality[] = [
+                            "480p",
+                            "540p",
+                            "720p",
+                          ];
                           const next =
-                            streamQuality === "540p" ? "720p" : "540p";
+                            order[
+                              (order.indexOf(streamQuality) + 1) % order.length
+                            ];
                           setStreamQuality(next);
                           if (isBroadcasting) {
                             void startBroadcast(next);
                           }
                         }}
-                        title={`Stream quality: ${streamQuality} (click to switch)`}
+                        title={`Stream quality: ${streamQuality} (click to switch 480p / 540p / 720p)`}
                         className="shrink-0 rounded-lg border border-white/10 bg-[#1A1B21] px-2 py-1 text-[10px] font-semibold text-zinc-300 transition hover:bg-zinc-800"
                       >
                         {streamQuality}
@@ -1104,6 +1188,24 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                             : "Stream to Room"}
                         </span>
                       </button>
+
+                      {isBroadcasting &&
+                        typeof document !== "undefined" &&
+                        document.pictureInPictureEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePip()}
+                            title="Pop out mini-player to keep video streaming when switching tabs"
+                            aria-label="Toggle Picture-in-Picture"
+                            className={`shrink-0 rounded-xl border p-1.5 transition ${
+                              isPipActive
+                                ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
+                                : "border-white/10 bg-[#1A1B21] text-zinc-300 hover:bg-zinc-800"
+                            }`}
+                          >
+                            <PictureInPicture2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                     </>
                   )}
 

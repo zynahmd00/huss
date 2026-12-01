@@ -51,6 +51,42 @@ interface RoomChatProps {
 }
 
 const QUICK_REACTIONS = ["❤️", "😂", "😮", "🔥", "👏", "😢"] as const;
+const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_STORED_MESSAGES = 200;
+
+interface StoredChatPayload {
+  updatedAt: number;
+  messages: ChatMessage[];
+}
+
+function mergeChatMessages(
+  existing: ChatMessage[],
+  incoming: ChatMessage[]
+): ChatMessage[] {
+  const map = new Map<string, ChatMessage>();
+  for (const msg of existing) {
+    if (msg?.id) map.set(msg.id, msg);
+  }
+  for (const msg of incoming) {
+    if (!msg?.id) continue;
+    const prev = map.get(msg.id);
+    if (!prev) {
+      map.set(msg.id, msg);
+    } else {
+      map.set(msg.id, {
+        ...prev,
+        ...msg,
+        reactions:
+          msg.reactions && Object.keys(msg.reactions).length > 0
+            ? msg.reactions
+            : prev.reactions,
+      });
+    }
+  }
+  return Array.from(map.values())
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .slice(-MAX_STORED_MESSAGES);
+}
 
 const EMOJI_CATEGORIES = [
   {
@@ -141,12 +177,53 @@ export default function RoomChat({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const pickerAreaRef = useRef<HTMLDivElement | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  const hasHydratedRef = useRef(false);
 
   const [clientId] = useState<string>(() =>
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `${username}-${Date.now()}`
   );
+
+  useEffect(() => {
+    messagesRef.current = messages;
+    if (!hasHydratedRef.current) return;
+    try {
+      const payload: StoredChatPayload = {
+        updatedAt: Date.now(),
+        messages: messages.slice(-MAX_STORED_MESSAGES),
+      };
+      localStorage.setItem(`huss_chat_${roomId}`, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota/access errors
+    }
+  }, [messages, roomId]);
+
+  // Load persisted per-room chat on mount (auto-expiring entries older than 24h)
+  useEffect(() => {
+    queueMicrotask(() => {
+      try {
+        const raw = localStorage.getItem(`huss_chat_${roomId}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<StoredChatPayload>;
+          if (
+            typeof parsed.updatedAt === "number" &&
+            Date.now() - parsed.updatedAt <= CHAT_TTL_MS &&
+            Array.isArray(parsed.messages)
+          ) {
+            setMessages((prev) => mergeChatMessages(parsed.messages!, prev));
+          } else {
+            localStorage.removeItem(`huss_chat_${roomId}`);
+          }
+        }
+      } catch {
+        // Ignore corrupt/inaccessible storage
+      } finally {
+        hasHydratedRef.current = true;
+      }
+    });
+  }, [roomId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -228,6 +305,30 @@ export default function RoomChat({
           )
         );
       })
+      .on("broadcast", { event: "chat-history-request" }, ({ payload }) => {
+        const req = payload as { senderId?: string };
+        if (!req?.senderId || req.senderId === clientId) return;
+        if (messagesRef.current.length === 0) return;
+
+        void channel.send({
+          type: "broadcast",
+          event: "chat-history-sync",
+          payload: {
+            senderId: clientId,
+            messages: messagesRef.current.slice(-50),
+          },
+        });
+      })
+      .on("broadcast", { event: "chat-history-sync" }, ({ payload }) => {
+        const data = payload as {
+          senderId?: string;
+          messages?: ChatMessage[];
+        };
+        if (!data?.senderId || data.senderId === clientId) return;
+        if (!Array.isArray(data.messages) || data.messages.length === 0) return;
+
+        setMessages((prev) => mergeChatMessages(prev, data.messages!));
+      })
       .on("presence", { event: "sync" }, updatePresenceCount)
       .on("presence", { event: "join" }, updatePresenceCount)
       .on("presence", { event: "leave" }, updatePresenceCount)
@@ -240,6 +341,11 @@ export default function RoomChat({
             onlineAt: new Date().toISOString(),
           });
           updatePresenceCount();
+          void channel.send({
+            type: "broadcast",
+            event: "chat-history-request",
+            payload: { senderId: clientId },
+          });
         } else if (
           subStatus === "CHANNEL_ERROR" ||
           subStatus === "TIMED_OUT"
