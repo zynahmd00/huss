@@ -67,9 +67,11 @@ import {
 import SyncedPlayer, {
   type CinemaPlayerHandle,
 } from "@/components/SyncedPlayer";
-import RoomChat, { type IncomingChatToast } from "@/components/RoomChat";
+import RoomChat from "@/components/RoomChat";
+import FullscreenChatOverlay from "@/components/FullscreenChatOverlay";
 import LocalFilePlayer from "@/components/LocalFilePlayer";
 import ProfileModal from "@/components/ProfileModal";
+import { useRoomChat, type IncomingChatToast } from "@/hooks/useRoomChat";
 import {
   UserAvatar,
   loadStoredProfile,
@@ -631,7 +633,9 @@ function FullscreenMessageToast({
         e.stopPropagation();
         onDismiss();
       }}
-      className="absolute right-4 top-4 z-50 flex max-w-[320px] cursor-pointer items-center gap-3 rounded-full border border-white/25 bg-gradient-to-br from-zinc-900/75 via-black/70 to-zinc-950/65 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4),inset_0_-1px_1px_rgba(255,255,255,0.12),0_12px_36px_rgba(0,0,0,0.6)] backdrop-blur-2xl backdrop-saturate-150 transition-all duration-300 animate-in fade-in slide-in-from-right-4 sm:max-w-[360px]"
+      onPointerDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
+      className="absolute right-4 top-16 z-50 flex max-w-[320px] cursor-pointer items-center gap-3 rounded-full border border-white/25 bg-gradient-to-br from-zinc-900/75 via-black/70 to-zinc-950/65 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4),inset_0_-1px_1px_rgba(255,255,255,0.12),0_12px_36px_rgba(0,0,0,0.6)] backdrop-blur-2xl backdrop-saturate-150 transition-all duration-300 animate-in fade-in slide-in-from-right-4 sm:max-w-[360px]"
     >
       <UserAvatar
         name={toast.sender}
@@ -683,6 +687,8 @@ function TheaterContent({
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [fullscreenToast, setFullscreenToast] =
     useState<IncomingChatToast | null>(null);
+  const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
+  const [fullscreenUnreadCount, setFullscreenUnreadCount] = useState(0);
 
   // Cinema control bar state
   const [linkPlaying, setLinkPlaying] = useState(false);
@@ -707,6 +713,7 @@ function TheaterContent({
   const skipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isFullscreenChatOpenRef = useRef(false);
   const stageModeRef = useRef<StageMode>(stageMode);
   const prevScreenActiveRef = useRef(false);
   const lastHandledLocalFileSidRef = useRef<string | null>(null);
@@ -778,6 +785,8 @@ function TheaterContent({
       setControlsVisible(!fs);
       if (!fs) {
         setFullscreenToast(null);
+        setIsFullscreenChatOpen(false);
+        setFullscreenUnreadCount(0);
         try {
           screen.orientation?.unlock?.();
         } catch {
@@ -817,6 +826,10 @@ function TheaterContent({
     };
   }, []);
 
+  useEffect(() => {
+    isFullscreenChatOpenRef.current = isFullscreenChatOpen;
+  }, [isFullscreenChatOpen]);
+
   const handleIncomingMessage = useCallback((msg: IncomingChatToast) => {
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
@@ -826,6 +839,10 @@ function TheaterContent({
     );
     if (!inFullscreen) return;
 
+    if (isFullscreenChatOpenRef.current) return;
+
+    setFullscreenUnreadCount((c) => c + 1);
+
     if (toastTimerRef.current) {
       clearTimeout(toastTimerRef.current);
     }
@@ -834,6 +851,17 @@ function TheaterContent({
       setFullscreenToast(null);
     }, 4500);
   }, []);
+
+  const chat = useRoomChat({
+    roomId,
+    username,
+    avatar: profile.avatar,
+    isChatVisible: isFullscreen
+      ? isFullscreenChatOpen
+      : isDesktop || mobileTab === "chat",
+    onOnlineCountChange,
+    onIncomingMessage: handleIncomingMessage,
+  });
 
   const triggerSkipFeedback = useCallback((side: "left" | "right") => {
     if (skipTimerRef.current) clearTimeout(skipTimerRef.current);
@@ -1585,7 +1613,7 @@ function TheaterContent({
             </div>
 
             {/* Darker Liquid Glass Fullscreen Message Notification Bubble */}
-            {isFullscreen && (
+            {isFullscreen && !isFullscreenChatOpen && (
               <FullscreenMessageToast
                 toast={fullscreenToast}
                 onDismiss={() => {
@@ -1593,9 +1621,30 @@ function TheaterContent({
                     clearTimeout(toastTimerRef.current);
                   }
                   setFullscreenToast(null);
+                  setFullscreenUnreadCount(0);
+                  setIsFullscreenChatOpen(true);
                 }}
               />
             )}
+
+            {/* Fullscreen Liquid-Glass Open Chat Pill & Mini Chat Overlay */}
+            <FullscreenChatOverlay
+              isFullscreen={isFullscreen}
+              isOpen={isFullscreenChatOpen}
+              unreadCount={fullscreenUnreadCount}
+              username={username}
+              avatar={profile.avatar}
+              chat={chat}
+              onOpen={() => {
+                if (toastTimerRef.current) {
+                  clearTimeout(toastTimerRef.current);
+                }
+                setFullscreenToast(null);
+                setFullscreenUnreadCount(0);
+                setIsFullscreenChatOpen(true);
+              }}
+              onClose={() => setIsFullscreenChatOpen(false)}
+            />
 
             {/* Host Double-Tap -10s / +10s Visual Feedback */}
             {skipFeedback === "left" && (
@@ -2047,12 +2096,9 @@ function TheaterContent({
             } flex-col lg:flex lg:min-h-0 lg:flex-1`}
           >
             <RoomChat
-              roomId={roomId}
               username={username}
               avatar={profile.avatar}
-              isChatVisible={isDesktop || mobileTab === "chat"}
-              onOnlineCountChange={onOnlineCountChange}
-              onIncomingMessage={handleIncomingMessage}
+              chat={chat}
             />
           </div>
         </aside>
