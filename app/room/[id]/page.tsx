@@ -67,7 +67,7 @@ import {
 import SyncedPlayer, {
   type CinemaPlayerHandle,
 } from "@/components/SyncedPlayer";
-import RoomChat from "@/components/RoomChat";
+import RoomChat, { type IncomingChatToast } from "@/components/RoomChat";
 import LocalFilePlayer from "@/components/LocalFilePlayer";
 import ProfileModal from "@/components/ProfileModal";
 import {
@@ -607,6 +607,53 @@ function MediaControlBar({
   );
 }
 
+function FullscreenMessageToast({
+  toast,
+  onDismiss,
+}: {
+  toast: IncomingChatToast | null;
+  onDismiss: () => void;
+}) {
+  if (!toast) return null;
+
+  const previewText = !toast.text
+    ? toast.hasImage
+      ? "Sent an image"
+      : ""
+    : toast.hasImage
+    ? `📷 ${toast.text}`
+    : toast.text;
+
+  return (
+    <div
+      role="status"
+      onClick={(e) => {
+        e.stopPropagation();
+        onDismiss();
+      }}
+      className="absolute right-4 top-4 z-50 flex max-w-[320px] cursor-pointer items-center gap-3 rounded-full border border-white/25 bg-gradient-to-br from-zinc-900/75 via-black/70 to-zinc-950/65 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4),inset_0_-1px_1px_rgba(255,255,255,0.12),0_12px_36px_rgba(0,0,0,0.6)] backdrop-blur-2xl backdrop-saturate-150 transition-all duration-300 animate-in fade-in slide-in-from-right-4 sm:max-w-[360px]"
+    >
+      <UserAvatar
+        name={toast.sender}
+        avatar={toast.senderAvatar}
+        size="md"
+        className="!h-9 !w-9 ring-1 ring-white/25"
+      />
+      <div className="min-w-0 flex-1 pr-1">
+        <p className="text-[9.5px] font-semibold uppercase leading-none tracking-[0.14em] text-white/65">
+          NEW MESSAGE
+        </p>
+        <p className="mt-0.5 truncate text-sm font-bold leading-tight text-white">
+          {toast.sender}
+        </p>
+        <p className="truncate text-xs leading-snug text-white/80">
+          {previewText}
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function TheaterContent({
   roomId,
   profile,
@@ -629,10 +676,13 @@ function TheaterContent({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
   const [isChatExpanded, setIsChatExpanded] = useState(false);
+  const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
   const [isDesktop, setIsDesktop] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [fullscreenToast, setFullscreenToast] =
+    useState<IncomingChatToast | null>(null);
 
   // Cinema control bar state
   const [linkPlaying, setLinkPlaying] = useState(false);
@@ -656,6 +706,7 @@ function TheaterContent({
   const lastTapZoneRef = useRef<"left" | "center" | "right">("center");
   const skipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stageModeRef = useRef<StageMode>(stageMode);
   const prevScreenActiveRef = useRef(false);
   const lastHandledLocalFileSidRef = useRef<string | null>(null);
@@ -690,6 +741,29 @@ function TheaterContent({
   }, []);
 
   useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+
+    const handleResize = () => {
+      if (window.innerWidth >= 1024) {
+        setIsKeyboardOpen(false);
+        return;
+      }
+      const heightDiff = window.innerHeight - vv.height;
+      if (heightDiff > 140) {
+        setIsKeyboardOpen(true);
+      } else if (heightDiff < 100) {
+        setIsKeyboardOpen(false);
+      }
+    };
+
+    vv.addEventListener("resize", handleResize);
+    return () => {
+      vv.removeEventListener("resize", handleResize);
+    };
+  }, []);
+
+  useEffect(() => {
     const handleFsChange = () => {
       const doc = document as Document & {
         webkitFullscreenElement?: Element | null;
@@ -703,6 +777,7 @@ function TheaterContent({
       setIsFullscreen(fs);
       setControlsVisible(!fs);
       if (!fs) {
+        setFullscreenToast(null);
         try {
           screen.orientation?.unlock?.();
         } catch {
@@ -738,7 +813,26 @@ function TheaterContent({
       if (tapTimerRef.current) clearTimeout(tapTimerRef.current);
       if (skipTimerRef.current) clearTimeout(skipTimerRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
+  }, []);
+
+  const handleIncomingMessage = useCallback((msg: IncomingChatToast) => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+    };
+    const inFullscreen = Boolean(
+      document.fullscreenElement || doc.webkitFullscreenElement
+    );
+    if (!inFullscreen) return;
+
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setFullscreenToast(msg);
+    toastTimerRef.current = setTimeout(() => {
+      setFullscreenToast(null);
+    }, 4500);
   }, []);
 
   const triggerSkipFeedback = useCallback((side: "left" | "right") => {
@@ -1091,12 +1185,14 @@ function TheaterContent({
     [maybeRoom, onUpdateProfile]
   );
 
+  const effectiveChatExpanded = isChatExpanded || isKeyboardOpen;
+
   const showOverlayBar = isFullscreen
     ? controlsVisible
     : controlsVisible || !isActivePlaying;
 
   return (
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#0B0A09] text-zinc-100">
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0B0A09] text-zinc-100">
       {hasLiveKit && (
         <>
           <LiveKitRoomBridge onRoomChange={setLivekitRoom} />
@@ -1282,8 +1378,14 @@ function TheaterContent({
           </button>
         </div>
 
-        {/* Second Row: 3-column centered layout [Room Code | Count] | [Mode Switcher] | [Profile Avatar] */}
-        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+        {/* Second Row: 3-column centered layout (hidden when chat/keyboard expanded on mobile) */}
+        <div
+          className={
+            effectiveChatExpanded
+              ? "hidden"
+              : "grid grid-cols-[1fr_auto_1fr] items-center gap-2"
+          }
+        >
           <div className="flex items-center gap-1 justify-self-start rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
             <button
               type="button"
@@ -1409,8 +1511,8 @@ function TheaterContent({
               className={`relative overflow-hidden bg-[#050507] transition-all duration-200 ${
                 isFullscreen
                   ? `h-full w-full ${!controlsVisible ? "cursor-none" : ""}`
-                  : isChatExpanded
-                  ? "max-h-[140px] w-full lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
+                  : effectiveChatExpanded
+                  ? "max-h-[128px] w-full lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
                   : "h-auto w-full lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
               }`}
             >
@@ -1481,6 +1583,19 @@ function TheaterContent({
                 onTimeUpdate={handleFileTimeUpdate}
               />
             </div>
+
+            {/* Darker Liquid Glass Fullscreen Message Notification Bubble */}
+            {isFullscreen && (
+              <FullscreenMessageToast
+                toast={fullscreenToast}
+                onDismiss={() => {
+                  if (toastTimerRef.current) {
+                    clearTimeout(toastTimerRef.current);
+                  }
+                  setFullscreenToast(null);
+                }}
+              />
+            )}
 
             {/* Host Double-Tap -10s / +10s Visual Feedback */}
             {skipFeedback === "left" && (
@@ -1799,10 +1914,10 @@ function TheaterContent({
             </div>
           )}
 
-          {/* Bottom Media Control Bar (hidden on mobile when chat sheet is expanded) */}
+          {/* Bottom Media Control Bar (hidden on mobile when chat/keyboard is expanded) */}
           <div
             className={`shrink-0 bg-[#0B0A09] lg:mt-3 lg:block lg:rounded-2xl lg:border lg:border-white/[0.08] lg:bg-[#121317] lg:px-4 lg:py-2 ${
-              isChatExpanded ? "hidden" : "block"
+              effectiveChatExpanded ? "hidden" : "block"
             }`}
           >
             {hasLiveKit ? (
@@ -1840,12 +1955,12 @@ function TheaterContent({
           <button
             type="button"
             onClick={() => setIsChatExpanded((prev) => !prev)}
-            aria-label={isChatExpanded ? "Collapse chat" : "Expand chat"}
-            title={isChatExpanded ? "Collapse chat" : "Expand chat"}
+            aria-label={effectiveChatExpanded ? "Collapse chat" : "Expand chat"}
+            title={effectiveChatExpanded ? "Collapse chat" : "Expand chat"}
             className="mx-auto flex w-full shrink-0 items-center justify-center gap-1.5 py-1.5 text-zinc-500 transition hover:text-zinc-300 lg:hidden"
           >
             <span className="h-1 w-10 rounded-full bg-white/20" />
-            {isChatExpanded ? (
+            {effectiveChatExpanded ? (
               <ChevronDown className="h-3.5 w-3.5 text-amber-400" />
             ) : (
               <ChevronUp className="h-3.5 w-3.5" />
@@ -1937,6 +2052,7 @@ function TheaterContent({
               avatar={profile.avatar}
               isChatVisible={isDesktop || mobileTab === "chat"}
               onOnlineCountChange={onOnlineCountChange}
+              onIncomingMessage={handleIncomingMessage}
             />
           </div>
         </aside>
@@ -2166,7 +2282,7 @@ function RoomPageInner() {
             videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
           },
         }}
-        className="h-dvh w-full"
+        className="h-[100dvh] w-full overflow-hidden"
       >
         <TheaterContent
           roomId={roomId}
@@ -2185,7 +2301,7 @@ function RoomPageInner() {
   }
 
   return (
-    <div data-lk-theme="default" className="h-dvh w-full">
+    <div data-lk-theme="default" className="h-[100dvh] w-full overflow-hidden">
       <TheaterContent
         roomId={roomId}
         profile={profile}

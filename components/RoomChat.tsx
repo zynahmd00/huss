@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
   getSupabaseClient,
@@ -11,6 +11,7 @@ import { UserAvatar } from "@/lib/avatars";
 import {
   AlertCircle,
   CheckCheck,
+  ImagePlus,
   MessageSquare,
   Reply,
   Send,
@@ -25,12 +26,21 @@ interface ReplyQuote {
   text: string;
 }
 
+export interface IncomingChatToast {
+  id: string;
+  sender: string;
+  senderAvatar?: string;
+  text: string;
+  hasImage: boolean;
+}
+
 interface ChatMessage {
   id: string;
   sender: string;
   senderId: string;
   senderAvatar?: string;
   text: string;
+  imageUrl?: string;
   timestamp: number;
   replyTo?: ReplyQuote;
   reactions?: Record<string, string[]>;
@@ -66,12 +76,14 @@ interface RoomChatProps {
   avatar?: string;
   isChatVisible?: boolean;
   onOnlineCountChange?: (count: number) => void;
+  onIncomingMessage?: (msg: IncomingChatToast) => void;
 }
 
 const QUICK_REACTIONS = ["❤️", "😂", "😮", "🔥", "👏", "😢"] as const;
 const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_STORED_MESSAGES = 200;
 const GROUP_WINDOW_MS = 2 * 60 * 1000;
+const MAX_IMAGE_DATA_URL_BYTES = 120 * 1024;
 
 interface StoredChatPayload {
   updatedAt: number;
@@ -96,6 +108,7 @@ function mergeChatMessages(
       map.set(msg.id, {
         ...prev,
         ...msg,
+        imageUrl: msg.imageUrl ?? prev.imageUrl,
         reactions:
           msg.reactions && Object.keys(msg.reactions).length > 0
             ? msg.reactions
@@ -187,39 +200,447 @@ function applySingleUserReaction(
   return next;
 }
 
+async function compressChatImage(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 720;
+        const scale = Math.min(1, maxDim / img.width, maxDim / img.height);
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          reject(new Error("Canvas unavailable"));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+
+        const qualities = [0.78, 0.62, 0.48];
+        let best = "";
+        for (const q of qualities) {
+          const webp = canvas.toDataURL("image/webp", q);
+          const candidate = webp.startsWith("data:image/webp")
+            ? webp
+            : canvas.toDataURL("image/jpeg", q);
+          best = candidate;
+          if (candidate.length <= MAX_IMAGE_DATA_URL_BYTES) {
+            break;
+          }
+        }
+
+        URL.revokeObjectURL(url);
+        resolve(best);
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not decode image"));
+    };
+    img.src = url;
+  });
+}
+
+function persistChatSafely(
+  roomId: string,
+  messages: ChatMessage[],
+  seenBy: Record<string, SeenReceipt>
+) {
+  const key = `huss_chat_${roomId}`;
+  const trimmed = messages.slice(-MAX_STORED_MESSAGES);
+
+  const trySave = (msgs: ChatMessage[]) => {
+    const payload: StoredChatPayload = {
+      updatedAt: Date.now(),
+      messages: msgs,
+      seenBy,
+    };
+    localStorage.setItem(key, JSON.stringify(payload));
+  };
+
+  try {
+    trySave(trimmed);
+  } catch {
+    // On QuotaExceededError, strip imageUrl from older messages first, then all
+    try {
+      const strippedOlder = trimmed.map((m, idx) =>
+        idx < trimmed.length - 5 && m.imageUrl
+          ? { ...m, imageUrl: undefined }
+          : m
+      );
+      trySave(strippedOlder);
+    } catch {
+      try {
+        const strippedAll = trimmed.map((m) =>
+          m.imageUrl ? { ...m, imageUrl: undefined } : m
+        );
+        trySave(strippedAll);
+      } catch {
+        // Ignore storage errors if completely full
+      }
+    }
+  }
+}
+
+interface ChatComposerProps {
+  replyingTo: ReplyQuote | null;
+  onCancelReply: () => void;
+  onSend: (payload: { text: string; imageUrl?: string }) => void;
+}
+
+/**
+ * Isolated composer component so message list / video timer re-renders never
+ * reset the Android IME composition buffer or caret position.
+ */
+const ChatComposer = memo(function ChatComposer({
+  replyingTo,
+  onCancelReply,
+  onSend,
+}: ChatComposerProps) {
+  const [inputKey, setInputKey] = useState(0);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [emojiCategory, setEmojiCategory] = useState(0);
+  const [pendingImage, setPendingImage] = useState<string | null>(null);
+  const [imageError, setImageError] = useState<string | null>(null);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const pickerAreaRef = useRef<HTMLDivElement | null>(null);
+  const clearGuardUntilRef = useRef(0);
+
+  useEffect(() => {
+    if (replyingTo) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [replyingTo]);
+
+  useEffect(() => {
+    if (!showEmojiPicker) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        pickerAreaRef.current &&
+        target &&
+        !pickerAreaRef.current.contains(target)
+      ) {
+        setShowEmojiPicker(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+    };
+  }, [showEmojiPicker]);
+
+  const handleImageFile = async (file: File) => {
+    setImageError(null);
+    try {
+      const compressed = await compressChatImage(file);
+      setPendingImage(compressed);
+    } catch {
+      setImageError("Could not process image.");
+    }
+  };
+
+  const handleSend = useCallback(
+    (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const inputEl = inputRef.current;
+      const rawText = inputEl?.value ?? "";
+      const text = rawText.trim();
+
+      if (!text && !pendingImage) return;
+
+      clearGuardUntilRef.current = Date.now() + 180;
+
+      if (inputEl) {
+        inputEl.value = "";
+        inputEl.blur();
+      }
+
+      onSend({
+        text,
+        ...(pendingImage ? { imageUrl: pendingImage } : {}),
+      });
+
+      setPendingImage(null);
+      setImageError(null);
+      setShowEmojiPicker(false);
+      setInputKey((k) => k + 1);
+
+      if (
+        typeof window !== "undefined" &&
+        window.matchMedia("(pointer: fine)").matches
+      ) {
+        requestAnimationFrame(() => {
+          inputRef.current?.focus({ preventScroll: true });
+        });
+      }
+    },
+    [pendingImage, onSend]
+  );
+
+  const handleInsertEmoji = (emoji: string) => {
+    const inputEl = inputRef.current;
+    if (!inputEl) return;
+
+    const start = inputEl.selectionStart ?? inputEl.value.length;
+    const end = inputEl.selectionEnd ?? start;
+    if (typeof inputEl.setRangeText === "function") {
+      inputEl.setRangeText(emoji, start, end, "end");
+    } else {
+      const val = inputEl.value;
+      inputEl.value = `${val.slice(0, start)}${emoji}${val.slice(end)}`;
+      const nextPos = start + emoji.length;
+      inputEl.setSelectionRange(nextPos, nextPos);
+    }
+    inputEl.focus({ preventScroll: true });
+  };
+
+  return (
+    <div ref={pickerAreaRef} className="relative shrink-0">
+      {/* Emoji Picker Popover */}
+      {showEmojiPicker && (
+        <div className="absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] shadow-2xl">
+          <div className="flex border-b border-white/[0.08] bg-[#121317] p-1">
+            {EMOJI_CATEGORIES.map((cat, idx) => (
+              <button
+                key={cat.label}
+                type="button"
+                onClick={() => setEmojiCategory(idx)}
+                title={cat.label}
+                className={`flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-xs transition ${
+                  emojiCategory === idx
+                    ? "bg-white text-[#09090B]"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <span>{cat.icon}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-8 gap-1 p-2">
+            {EMOJI_CATEGORIES[emojiCategory].emojis.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                onClick={() => handleInsertEmoji(emoji)}
+                className="flex h-8 w-full items-center justify-center rounded-lg text-base transition hover:bg-white/10 active:scale-95"
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Reply Preview Strip */}
+      {replyingTo && (
+        <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#1A1B21] px-3 py-1.5 text-xs">
+          <div className="min-w-0 flex-1 border-l-2 border-amber-500 pl-2">
+            <span className="font-semibold text-amber-400">
+              Replying to {replyingTo.sender}:{" "}
+            </span>
+            <span className="truncate text-zinc-400">{replyingTo.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onCancelReply}
+            aria-label="Cancel reply"
+            className="shrink-0 rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Pending Image Thumbnail Bar */}
+      {pendingImage && (
+        <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#1A1B21] px-3 py-1.5">
+          <div className="flex items-center gap-2">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={pendingImage}
+              alt="Pending attachment"
+              className="h-11 w-11 rounded-lg border border-white/10 object-cover"
+            />
+            <span className="text-[11px] text-zinc-300">Ready to send</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPendingImage(null)}
+            aria-label="Remove image"
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {imageError && (
+        <div className="border-t border-red-500/20 bg-red-950/50 px-3 py-1 text-[11px] text-red-300">
+          {imageError}
+        </div>
+      )}
+
+      {/* Uncontrolled Dark Pill Composer + Full-Brightness Amber Send */}
+      <div className="border-t border-white/[0.08] p-2 sm:p-2.5">
+        <form onSubmit={handleSend} className="flex items-center gap-2">
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void handleImageFile(file);
+            }}
+            className="hidden"
+          />
+
+          <div className="flex min-w-0 flex-1 items-center gap-0.5 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-1.5 py-1">
+            <button
+              type="button"
+              onClick={() => setShowEmojiPicker((prev) => !prev)}
+              title="Insert emoji"
+              aria-label="Insert emoji"
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
+                showEmojiPicker
+                  ? "bg-amber-500/20 text-amber-400"
+                  : "text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+              }`}
+            >
+              <Smile className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              title="Share image"
+              aria-label="Share image"
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
+                pendingImage
+                  ? "bg-amber-500/20 text-amber-400"
+                  : "text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+              }`}
+            >
+              <ImagePlus className="h-4 w-4" />
+            </button>
+            <input
+              key={inputKey}
+              ref={inputRef}
+              type="text"
+              defaultValue=""
+              dir="ltr"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              enterKeyHint="send"
+              maxLength={500}
+              onInput={(e) => {
+                if (Date.now() < clearGuardUntilRef.current) {
+                  e.currentTarget.value = "";
+                }
+              }}
+              onCompositionEnd={(e) => {
+                if (Date.now() < clearGuardUntilRef.current) {
+                  e.currentTarget.value = "";
+                }
+              }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  (e.nativeEvent.isComposing || e.keyCode === 229)
+                ) {
+                  e.preventDefault();
+                }
+              }}
+              onPaste={(e) => {
+                const items = e.clipboardData?.items;
+                if (!items) return;
+                for (const item of Array.from(items)) {
+                  if (item.type.startsWith("image/")) {
+                    const file = item.getAsFile();
+                    if (file) {
+                      e.preventDefault();
+                      void handleImageFile(file);
+                      break;
+                    }
+                  }
+                }
+              }}
+              placeholder="Send a message..."
+              className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-zinc-100 placeholder-zinc-500 outline-none"
+            />
+          </div>
+          <button
+            type="submit"
+            aria-label="Send message"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-zinc-950 transition hover:bg-amber-400 active:scale-95"
+          >
+            <Send className="h-4 w-4" />
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+});
+
 const RoomChat = memo(function RoomChat({
   roomId,
   username,
   avatar = "preset:cinema-cat",
   isChatVisible = true,
   onOnlineCountChange,
+  onIncomingMessage,
 }: RoomChatProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [seenBy, setSeenBy] = useState<Record<string, SeenReceipt>>({});
-  const [canSend, setCanSend] = useState(false);
   const [status, setStatus] = useState<
     "connected" | "connecting" | "error" | "unconfigured"
   >(() => (isSupabaseConfigured() ? "connecting" : "unconfigured"));
   const [chatError, setChatError] = useState<string | null>(null);
 
   const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
-  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const [emojiCategory, setEmojiCategory] = useState(0);
   const [activeReactionMsgId, setActiveReactionMsgId] = useState<string | null>(
     null
   );
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const pickerAreaRef = useRef<HTMLDivElement | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const messagesRef = useRef<ChatMessage[]>(messages);
   const seenByRef = useRef<Record<string, SeenReceipt>>(seenBy);
+  const replyingToRef = useRef<ReplyQuote | null>(replyingTo);
+  const statusRef = useRef(status);
   const hasHydratedRef = useRef(false);
   const lastSentSeenIdRef = useRef<string | null>(null);
   const seenDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onIncomingMessageRef = useRef(onIncomingMessage);
+
+  useEffect(() => {
+    onIncomingMessageRef.current = onIncomingMessage;
+  }, [onIncomingMessage]);
+
+  useEffect(() => {
+    replyingToRef.current = replyingTo;
+  }, [replyingTo]);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   const [clientId] = useState<string>(() =>
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -232,16 +653,7 @@ const RoomChat = memo(function RoomChat({
     messagesRef.current = messages;
     seenByRef.current = seenBy;
     if (!hasHydratedRef.current) return;
-    try {
-      const payload: StoredChatPayload = {
-        updatedAt: Date.now(),
-        messages: messages.slice(-MAX_STORED_MESSAGES),
-        seenBy,
-      };
-      localStorage.setItem(`huss_chat_${roomId}`, JSON.stringify(payload));
-    } catch {
-      // Ignore storage quota/access errors
-    }
+    persistChatSafely(roomId, messages, seenBy);
   }, [messages, seenBy, roomId]);
 
   // Load persisted per-room chat on mount (auto-expiring entries older than 24h)
@@ -277,32 +689,20 @@ const RoomChat = memo(function RoomChat({
   }, [messages.length]);
 
   useEffect(() => {
+    if (!activeReactionMsgId) return;
     const handleOutsideClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (
-        showEmojiPicker &&
-        pickerAreaRef.current &&
-        target &&
-        !pickerAreaRef.current.contains(target)
-      ) {
-        setShowEmojiPicker(false);
-      }
-      if (
-        activeReactionMsgId &&
-        target &&
-        !target.closest("[data-reaction-popover]")
-      ) {
+      if (target && !target.closest("[data-reaction-popover]")) {
         setActiveReactionMsgId(null);
       }
     };
-
     document.addEventListener("mousedown", handleOutsideClick);
     return () => {
       document.removeEventListener("mousedown", handleOutsideClick);
     };
-  }, [showEmojiPicker, activeReactionMsgId]);
+  }, [activeReactionMsgId]);
 
-  // Helper to broadcast a debounced chat-seen receipt when visible
+  // Broadcast debounced chat-seen receipt when visible
   useEffect(() => {
     const sendSeenIfReady = () => {
       if (!isChatVisible || document.visibilityState !== "visible") return;
@@ -383,6 +783,15 @@ const RoomChat = memo(function RoomChat({
           if (prev.some((m) => m.id === msg.id)) return prev;
           return [...prev, msg];
         });
+        if (msg.senderId !== clientId) {
+          onIncomingMessageRef.current?.({
+            id: msg.id,
+            sender: msg.sender,
+            senderAvatar: msg.senderAvatar,
+            text: msg.text,
+            hasImage: Boolean(msg.imageUrl),
+          });
+        }
       })
       .on("broadcast", { event: "chat-reaction" }, ({ payload }) => {
         const data = payload as ReactionPayload;
@@ -426,12 +835,19 @@ const RoomChat = memo(function RoomChat({
         if (!req?.senderId || req.senderId === clientId) return;
 
         if (messagesRef.current.length > 0) {
+          const slice = messagesRef.current.slice(-50);
+          // Keep imageUrl only on the latest 10 messages to stay well below Broadcast payload limits
+          const lightweight = slice.map((m, idx) =>
+            idx < slice.length - 10 && m.imageUrl
+              ? { ...m, imageUrl: undefined }
+              : m
+          );
           void channel.send({
             type: "broadcast",
             event: "chat-history-sync",
             payload: {
               senderId: clientId,
-              messages: messagesRef.current.slice(-50),
+              messages: lightweight,
               seenBy: seenByRef.current,
             },
           });
@@ -503,46 +919,44 @@ const RoomChat = memo(function RoomChat({
     };
   }, [roomId, username, avatar, clientId, onOnlineCountChange]);
 
-  const handleSend = (e: React.FormEvent) => {
-    e.preventDefault();
-    const inputEl = inputRef.current;
-    const text = inputEl?.value.trim() ?? "";
-    if (!text) return;
+  const handleComposerSend = useCallback(
+    ({ text, imageUrl }: { text: string; imageUrl?: string }) => {
+      const msg: ChatMessage = {
+        id:
+          typeof crypto !== "undefined" &&
+          typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random()}`,
+        sender: username,
+        senderId: clientId,
+        senderAvatar: avatar,
+        text,
+        ...(imageUrl ? { imageUrl } : {}),
+        timestamp: Date.now(),
+        ...(replyingToRef.current ? { replyTo: replyingToRef.current } : {}),
+      };
 
-    const msg: ChatMessage = {
-      id:
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random()}`,
-      sender: username,
-      senderId: clientId,
-      senderAvatar: avatar,
-      text,
-      timestamp: Date.now(),
-      ...(replyingTo ? { replyTo: replyingTo } : {}),
-    };
-
-    setMessages((prev) => {
-      if (prev.some((m) => m.id === msg.id)) return prev;
-      return [...prev, msg];
-    });
-
-    if (channelRef.current && status === "connected") {
-      void channelRef.current.send({
-        type: "broadcast",
-        event: "chat-message",
-        payload: msg,
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === msg.id)) return prev;
+        return [...prev, msg];
       });
-    }
 
-    if (inputEl) {
-      inputEl.value = "";
-      inputEl.focus();
-    }
-    setCanSend(false);
+      if (channelRef.current && statusRef.current === "connected") {
+        void channelRef.current.send({
+          type: "broadcast",
+          event: "chat-message",
+          payload: msg,
+        });
+      }
+
+      setReplyingTo(null);
+    },
+    [username, clientId, avatar]
+  );
+
+  const handleCancelReply = useCallback(() => {
     setReplyingTo(null);
-    setShowEmojiPicker(false);
-  };
+  }, []);
 
   const handleToggleReaction = (messageId: string, emoji: string) => {
     setMessages((prev) =>
@@ -587,27 +1001,6 @@ const RoomChat = memo(function RoomChat({
     setTimeout(() => {
       setHighlightedMsgId((prev) => (prev === messageId ? null : prev));
     }, 1500);
-  };
-
-  const handleInsertEmoji = (emoji: string) => {
-    const inputEl = inputRef.current;
-    if (!inputEl) return;
-
-    const start = inputEl.selectionStart ?? inputEl.value.length;
-    const end = inputEl.selectionEnd ?? start;
-    if (typeof inputEl.setRangeText === "function") {
-      inputEl.setRangeText(emoji, start, end, "end");
-    } else {
-      const val = inputEl.value;
-      inputEl.value = `${val.slice(0, start)}${emoji}${val.slice(end)}`;
-      const nextPos = start + emoji.length;
-      inputEl.setSelectionRange(nextPos, nextPos);
-    }
-
-    if (!canSend && inputEl.value.trim().length > 0) {
-      setCanSend(true);
-    }
-    inputEl.focus();
   };
 
   const formatTime = (ts: number) =>
@@ -735,7 +1128,6 @@ const RoomChat = memo(function RoomChat({
                   isGrouped ? "pt-0" : "pt-1"
                 } ${isHighlighted ? "bg-amber-500/10" : ""}`}
               >
-                {/* Left Avatar (hidden on grouped follow-up messages, keep width aligned) */}
                 {isGrouped ? (
                   <div className="w-7 shrink-0" />
                 ) : (
@@ -747,7 +1139,6 @@ const RoomChat = memo(function RoomChat({
                   />
                 )}
 
-                {/* Right Content Column */}
                 <div className="min-w-0 flex-1">
                   {!isGrouped && (
                     <div className="mb-0.5 flex items-baseline gap-2">
@@ -784,7 +1175,18 @@ const RoomChat = memo(function RoomChat({
                           </span>
                         </button>
                       )}
-                      <span>{msg.text}</span>
+                      {msg.imageUrl && (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={msg.imageUrl}
+                          alt="Shared chat image"
+                          onClick={() => setLightboxImage(msg.imageUrl!)}
+                          className={`max-h-[240px] max-w-[220px] cursor-pointer rounded-xl border border-white/10 object-cover transition hover:opacity-90 sm:max-w-[260px] ${
+                            msg.text ? "mb-1.5" : ""
+                          }`}
+                        />
+                      )}
+                      {msg.text && <span>{msg.text}</span>}
                     </div>
 
                     {/* Reply & React Action Buttons */}
@@ -798,9 +1200,8 @@ const RoomChat = memo(function RoomChat({
                           setReplyingTo({
                             id: msg.id,
                             sender: isSelf ? username : msg.sender,
-                            text: msg.text,
+                            text: msg.text || (msg.imageUrl ? "📷 Image" : ""),
                           });
-                          inputRef.current?.focus();
                         }}
                         title="Reply"
                         aria-label="Reply to message"
@@ -918,108 +1319,36 @@ const RoomChat = memo(function RoomChat({
         <div ref={bottomRef} />
       </div>
 
-      {/* Bottom Input Area (Reply Preview + Emoji Picker + Uncontrolled Form) */}
-      <div ref={pickerAreaRef} className="relative shrink-0">
-        {/* Emoji Picker Popover */}
-        {showEmojiPicker && (
-          <div className="absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] shadow-2xl">
-            <div className="flex border-b border-white/[0.08] bg-[#121317] p-1">
-              {EMOJI_CATEGORIES.map((cat, idx) => (
-                <button
-                  key={cat.label}
-                  type="button"
-                  onClick={() => setEmojiCategory(idx)}
-                  title={cat.label}
-                  className={`flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-xs transition ${
-                    emojiCategory === idx
-                      ? "bg-white text-[#09090B]"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <span>{cat.icon}</span>
-                </button>
-              ))}
-            </div>
+      {/* Isolated Uncontrolled Chat Composer */}
+      <ChatComposer
+        replyingTo={replyingTo}
+        onCancelReply={handleCancelReply}
+        onSend={handleComposerSend}
+      />
 
-            <div className="grid grid-cols-8 gap-1 p-2">
-              {EMOJI_CATEGORIES[emojiCategory].emojis.map((emoji) => (
-                <button
-                  key={emoji}
-                  type="button"
-                  onClick={() => handleInsertEmoji(emoji)}
-                  className="flex h-8 w-full items-center justify-center rounded-lg text-base transition hover:bg-white/10 active:scale-95"
-                >
-                  {emoji}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Reply Preview Strip */}
-        {replyingTo && (
-          <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#1A1B21] px-3 py-1.5 text-xs">
-            <div className="min-w-0 flex-1 border-l-2 border-amber-500 pl-2">
-              <span className="font-semibold text-amber-400">
-                Replying to {replyingTo.sender}:{" "}
-              </span>
-              <span className="truncate text-zinc-400">{replyingTo.text}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setReplyingTo(null)}
-              aria-label="Cancel reply"
-              className="shrink-0 rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Uncontrolled Dark Pill Composer + Full-Brightness Amber Send */}
-        <div className="border-t border-white/[0.08] p-2 sm:p-2.5">
-          <form onSubmit={handleSend} className="flex items-center gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-1.5 py-1">
-              <button
-                type="button"
-                onClick={() => setShowEmojiPicker((prev) => !prev)}
-                title="Insert emoji"
-                aria-label="Insert emoji"
-                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
-                  showEmojiPicker
-                    ? "bg-amber-500/20 text-amber-400"
-                    : "text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
-                }`}
-              >
-                <Smile className="h-4 w-4" />
-              </button>
-              <input
-                ref={inputRef}
-                type="text"
-                defaultValue=""
-                dir="ltr"
-                autoComplete="off"
-                maxLength={500}
-                onChange={(e) => {
-                  const hasText = e.currentTarget.value.trim().length > 0;
-                  if (hasText !== canSend) {
-                    setCanSend(hasText);
-                  }
-                }}
-                placeholder="Send a message..."
-                className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-zinc-100 placeholder-zinc-500 outline-none"
-              />
-            </div>
-            <button
-              type="submit"
-              aria-label="Send message"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-zinc-950 transition hover:bg-amber-400 active:scale-95"
-            >
-              <Send className="h-4 w-4" />
-            </button>
-          </form>
+      {/* Dark Glass Image Lightbox Modal */}
+      {lightboxImage && (
+        <div
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-md"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            aria-label="Close image preview"
+            className="absolute right-4 top-4 rounded-full border border-white/15 bg-zinc-900/80 p-2 text-zinc-200 transition hover:bg-zinc-800"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={lightboxImage}
+            alt="Full size chat image"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-[92vw] rounded-2xl border border-white/15 object-contain shadow-2xl"
+          />
         </div>
-      </div>
+      )}
     </div>
   );
 });
