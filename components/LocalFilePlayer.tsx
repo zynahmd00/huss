@@ -25,8 +25,16 @@ import {
 } from "@/lib/supabase";
 import { safePlay } from "@/lib/media";
 import type { CinemaPlayerHandle } from "@/components/SyncedPlayer";
+import type {
+  AudioTrackInfo,
+  SubtitleCue,
+  SubtitleTrackInfo,
+} from "@/lib/mediaTracks";
 import {
   AlertCircle,
+  AudioLines,
+  Captions,
+  Check,
   FileVideo,
   Info,
   Loader2,
@@ -82,14 +90,19 @@ const QUALITY_CONFIG: Record<
   "720p": { maxW: 1280, maxH: 720, maxBitrate: 2_000_000 },
 };
 
-interface VideoAudioPipeline {
+interface SharedAudioPipeline {
   ctx: AudioContext;
-  source: MediaElementAudioSourceNode;
+  videoSource: MediaElementAudioSourceNode;
+  videoGain: GainNode;
+  altSource: MediaElementAudioSourceNode;
+  altGain: GainNode;
+  mixBus: GainNode;
+  hostVolumeGain: GainNode;
   dest: MediaStreamAudioDestinationNode;
 }
 
 // Keep at most one MediaElementAudioSourceNode per <video> DOM element
-const videoAudioMap = new WeakMap<HTMLVideoElement, VideoAudioPipeline>();
+const videoAudioMap = new WeakMap<HTMLVideoElement, SharedAudioPipeline>();
 
 interface FFmpegInstance {
   on: (
@@ -149,10 +162,129 @@ function loadFFmpegRuntime(): Promise<FFmpegWASMGlobal> {
   return ffmpegScriptPromise;
 }
 
+function findActiveCueText(cues: SubtitleCue[], timeSec: number): string {
+  if (cues.length === 0) return "";
+  // Binary search for efficiency
+  let lo = 0;
+  let hi = cues.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cue = cues[mid];
+    if (timeSec < cue.start) {
+      hi = mid - 1;
+    } else if (timeSec > cue.end) {
+      lo = mid + 1;
+    } else {
+      return cue.text;
+    }
+  }
+  return "";
+}
+
+function drawCanvasSubtitles(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  canvasW: number,
+  canvasH: number
+) {
+  if (!text) return;
+
+  const fontSize = Math.max(14, Math.round(canvasH * 0.05));
+  ctx.save();
+  ctx.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const maxLineWidth = canvasW * 0.86;
+  const paragraphs = text.split("\n");
+  const wrappedLines: string[] = [];
+
+  for (const para of paragraphs) {
+    const words = para.split(/\s+/).filter(Boolean);
+    let current = "";
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width > maxLineWidth && current) {
+        wrappedLines.push(current);
+        current = word;
+      } else {
+        current = candidate;
+      }
+    }
+    if (current) wrappedLines.push(current);
+  }
+
+  if (wrappedLines.length === 0) {
+    ctx.restore();
+    return;
+  }
+
+  const lineHeight = fontSize * 1.28;
+  const padX = Math.round(fontSize * 0.6);
+  const padY = Math.round(fontSize * 0.35);
+  const blockHeight = wrappedLines.length * lineHeight + padY * 2;
+  const maxMeasured = Math.max(
+    ...wrappedLines.map((l) => ctx.measureText(l).width)
+  );
+  const blockWidth = Math.min(canvasW * 0.92, maxMeasured + padX * 2);
+
+  const bottomMargin = Math.max(14, Math.round(canvasH * 0.055));
+  const boxX = (canvasW - blockWidth) / 2;
+  const boxY = canvasH - bottomMargin - blockHeight;
+
+  ctx.fillStyle = "rgba(9, 9, 11, 0.72)";
+  ctx.beginPath();
+  ctx.roundRect(boxX, boxY, blockWidth, blockHeight, 8);
+  ctx.fill();
+
+  ctx.lineWidth = Math.max(2, Math.round(fontSize * 0.14));
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
+  ctx.fillStyle = "#FFFFFF";
+
+  for (let i = 0; i < wrappedLines.length; i++) {
+    const y = boxY + padY + lineHeight * (i + 0.5);
+    ctx.strokeText(wrappedLines[i], canvasW / 2, y);
+    ctx.fillText(wrappedLines[i], canvasW / 2, y);
+  }
+
+  ctx.restore();
+}
+
 const DRIFT_THRESHOLD_SECONDS = 1.5;
 const TWO_GB_BYTES = 2 * 1024 * 1024 * 1024;
 const LOCAL_FILE_VIDEO_NAME = "local-file-video";
 const LOCAL_FILE_AUDIO_NAME = "local-file-audio";
+
+const LANG_LABEL_MAP: Record<string, string> = {
+  eng: "English",
+  en: "English",
+  hin: "Hindi",
+  hi: "Hindi",
+  jpn: "Japanese",
+  ja: "Japanese",
+  ben: "Bengali",
+  bn: "Bengali",
+  spa: "Spanish",
+  es: "Spanish",
+  fre: "French",
+  fra: "French",
+  fr: "French",
+  ger: "German",
+  deu: "German",
+  de: "German",
+  kor: "Korean",
+  ko: "Korean",
+  chi: "Chinese",
+  zho: "Chinese",
+  zh: "Chinese",
+  ara: "Arabic",
+  ar: "Arabic",
+  und: "Default",
+};
+
+function formatLangLabel(lang: string): string {
+  return LANG_LABEL_MAP[lang.toLowerCase()] ?? lang.toUpperCase();
+}
 
 const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
   function LocalFilePlayer(
@@ -172,8 +304,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     ref
   ) {
     const videoRef = useRef<WebKitVideoElement | null>(null);
+    const altAudioRef = useRef<HTMLAudioElement | null>(null);
     const guestVideoRef = useRef<HTMLVideoElement | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const subFileInputRef = useRef<HTMLInputElement | null>(null);
     const channelRef = useRef<RealtimeChannel | null>(null);
     const isRemoteRef = useRef(false);
 
@@ -183,6 +317,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const workerRef = useRef<Worker | null>(null);
     const workerUrlRef = useRef<string | null>(null);
     const lastDrawnTimeRef = useRef<number>(-1);
+    const lastDrawnCueRef = useRef<string>("");
     const isPublishingRef = useRef(false);
 
     const [clientId] = useState<string>(() =>
@@ -207,6 +342,24 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [syncError, setSyncError] = useState<string | null>(null);
     const [codecError, setCodecError] = useState<string | null>(null);
 
+    // Multi-audio & subtitle state
+    const [isProbingTracks, setIsProbingTracks] = useState(false);
+    const [audioTracks, setAudioTracks] = useState<AudioTrackInfo[]>([]);
+    const [subtitleTracks, setSubtitleTracks] = useState<SubtitleTrackInfo[]>(
+      []
+    );
+    const [activeAudioIndex, setActiveAudioIndex] = useState(0);
+    const [isExtractingAudio, setIsExtractingAudio] = useState(false);
+    const [showAudioMenu, setShowAudioMenu] = useState(false);
+
+    const [activeSubKey, setActiveSubKey] = useState<string>("off"); // "off" | "emb:<idx>" | "ext:<name>"
+    const [externalSubLabel, setExternalSubLabel] = useState<string | null>(
+      null
+    );
+    const [isExtractingSub, setIsExtractingSub] = useState(false);
+    const [showSubMenu, setShowSubMenu] = useState(false);
+    const [activeCueText, setActiveCueText] = useState("");
+
     const selectedFileRef = useRef<File | null>(null);
     const isTranscodingRef = useRef(false);
     const audioFixedRef = useRef(false);
@@ -219,9 +372,37 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const lastProgressSentRef = useRef(0);
     const guestTimeRef = useRef({ current: 0, duration: 0 });
     const onTimeUpdateRef = useRef(onTimeUpdate);
+    const activeAudioIndexRef = useRef(activeAudioIndex);
+    const audioCacheRef = useRef<Map<string, string>>(new Map());
+    const subCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
+    const activeSubCuesRef = useRef<SubtitleCue[]>([]);
+    const toolbarPopoverRef = useRef<HTMLDivElement | null>(null);
+
     useEffect(() => {
       onTimeUpdateRef.current = onTimeUpdate;
     }, [onTimeUpdate]);
+
+    useEffect(() => {
+      activeAudioIndexRef.current = activeAudioIndex;
+    }, [activeAudioIndex]);
+
+    // Close Audio / Subtitle popovers on outside click
+    useEffect(() => {
+      if (!showAudioMenu && !showSubMenu) return;
+      const handleOutside = (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (
+          toolbarPopoverRef.current &&
+          target &&
+          !toolbarPopoverRef.current.contains(target)
+        ) {
+          setShowAudioMenu(false);
+          setShowSubMenu(false);
+        }
+      };
+      document.addEventListener("mousedown", handleOutside);
+      return () => document.removeEventListener("mousedown", handleOutside);
+    }, [showAudioMenu, showSubMenu]);
 
     const [remoteStreamState, setRemoteStreamState] = useState<{
       videoSid: string | null;
@@ -293,10 +474,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         });
       };
 
-      const handleRoomEvent = (
-        ...args: unknown[]
-      ) => {
-        // Ignore events emitted for the local participant
+      const handleRoomEvent = (...args: unknown[]) => {
         const maybeParticipant = args.find(
           (a): a is { isLocal?: boolean } =>
             typeof a === "object" && a !== null && "isLocal" in a
@@ -382,7 +560,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       return () => clearInterval(interval);
     }, [isReceivingStream, playing]);
 
-    // Guest return-to-tab auto-resume (prevents frozen video after switching apps/tabs on Android)
+    // Guest return-to-tab auto-resume
     useEffect(() => {
       if (!isReceivingStream) return;
 
@@ -418,6 +596,59 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       };
     }, [objectUrl]);
 
+    // Helper: get or initialize shared AudioContext mixBus for videoEl + altAudioEl
+    const ensureSharedAudioPipeline = useCallback(async (): Promise<
+      SharedAudioPipeline | null
+    > => {
+      const videoEl = videoRef.current;
+      const altEl = altAudioRef.current;
+      if (!videoEl || !altEl) return null;
+
+      let pipeline = videoAudioMap.get(videoEl);
+      if (!pipeline) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        const ctx = new AudioCtx();
+        const videoSource = ctx.createMediaElementSource(videoEl);
+        const videoGain = ctx.createGain();
+        const altSource = ctx.createMediaElementSource(altEl);
+        const altGain = ctx.createGain();
+        const mixBus = ctx.createGain();
+        const hostVolumeGain = ctx.createGain();
+        const dest = ctx.createMediaStreamDestination();
+
+        const isAlt = activeAudioIndexRef.current > 0;
+        videoGain.gain.value = isAlt ? 0 : 1;
+        altGain.gain.value = isAlt ? 1 : 0;
+        hostVolumeGain.gain.value = mutedRef.current ? 0 : volumeRef.current;
+
+        videoSource.connect(videoGain);
+        videoGain.connect(mixBus);
+        altSource.connect(altGain);
+        altGain.connect(mixBus);
+        mixBus.connect(hostVolumeGain);
+        hostVolumeGain.connect(ctx.destination);
+        mixBus.connect(dest);
+
+        pipeline = {
+          ctx,
+          videoSource,
+          videoGain,
+          altSource,
+          altGain,
+          mixBus,
+          hostVolumeGain,
+          dest,
+        };
+        videoAudioMap.set(videoEl, pipeline);
+      }
+
+      await pipeline.ctx.resume();
+      return pipeline;
+    }, []);
+
     const stopDrawLoop = useCallback(() => {
       if (workerRef.current) {
         try {
@@ -433,6 +664,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         workerUrlRef.current = null;
       }
       lastDrawnTimeRef.current = -1;
+      lastDrawnCueRef.current = "";
     }, []);
 
     // Stop draw loop, unpublish LiveKit tracks, stop canvas video track, release canvas
@@ -487,7 +719,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       setIsBroadcasting(false);
     }, [room, stopDrawLoop]);
 
-    // Crash-safe 480p/540p/720p <canvas> + Web Worker frame pacer + Web Audio API + VP8
+    // Crash-safe 480p/540p/720p <canvas> (with burned-in subtitles) + Shared MixBus Audio + VP8
     const startBroadcast = useCallback(
       async (qualityOverride?: StreamQuality) => {
         if (
@@ -516,7 +748,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         try {
           await stopBroadcast();
 
-          // 1. Scale offscreen <canvas> to fit target resolution with even dimensions
           const srcW = videoEl.videoWidth || maxW;
           const srcH = videoEl.videoHeight || maxH;
           const scale = Math.min(1, maxW / srcW, maxH / srcH);
@@ -535,7 +766,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           }
           canvasRef.current = canvas;
 
-          // Capture with captureStream(0) + manual requestFrame() if supported, else captureStream(30)
           let canvasStream = canvas.captureStream(0);
           let videoTrack = canvasStream.getVideoTracks()[0] as
             | (MediaStreamTrack & { requestFrame?: () => void })
@@ -553,14 +783,18 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           videoTrack.contentHint = "motion";
           canvasVideoTrackRef.current = videoTrack;
 
-          // Draw initial frame if ready
           if (videoEl.readyState >= 2) {
             ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+            const initialCue = findActiveCueText(
+              activeSubCuesRef.current,
+              videoEl.currentTime
+            );
+            drawCanvasSubtitles(ctx2d, initialCue, targetW, targetH);
             lastDrawnTimeRef.current = videoEl.currentTime;
+            lastDrawnCueRef.current = initialCue;
             videoTrack.requestFrame?.();
           }
 
-          // Start 30fps inline Web Worker frame pacer (resistant to background-tab timer throttling)
           const workerCode = `
             let timer = null;
             self.onmessage = (e) => {
@@ -582,37 +816,30 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
           const activeTrack = videoTrack;
           worker.onmessage = () => {
-            if (
+            if (videoEl.readyState < 2) return;
+            const curCue = findActiveCueText(
+              activeSubCuesRef.current,
+              videoEl.currentTime
+            );
+            const timeChanged =
               !videoEl.paused &&
-              videoEl.readyState >= 2 &&
-              videoEl.currentTime !== lastDrawnTimeRef.current
-            ) {
+              videoEl.currentTime !== lastDrawnTimeRef.current;
+            const cueChanged = curCue !== lastDrawnCueRef.current;
+
+            if (timeChanged || cueChanged) {
               ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
+              drawCanvasSubtitles(ctx2d, curCue, targetW, targetH);
               lastDrawnTimeRef.current = videoEl.currentTime;
+              lastDrawnCueRef.current = curCue;
               activeTrack.requestFrame?.();
             }
           };
           worker.postMessage("start");
 
-          // 2. Web Audio API capture (at most once per <video> element via WeakMap)
-          let pipeline = videoAudioMap.get(videoEl);
-          if (!pipeline) {
-            const AudioCtx =
-              window.AudioContext ||
-              (window as unknown as { webkitAudioContext: typeof AudioContext })
-                .webkitAudioContext;
-            const ctx = new AudioCtx();
-            const source = ctx.createMediaElementSource(videoEl);
-            const dest = ctx.createMediaStreamDestination();
-            source.connect(ctx.destination);
-            source.connect(dest);
-            pipeline = { ctx, source, dest };
-            videoAudioMap.set(videoEl, pipeline);
-          }
-          await pipeline.ctx.resume();
-          const audioTrack = pipeline.dest.stream.getAudioTracks()[0];
+          // Shared Web Audio mixBus (supports instant mid-stream language switching)
+          const pipeline = await ensureSharedAudioPipeline();
+          const audioTrack = pipeline?.dest.stream.getAudioTracks()[0];
 
-          // 3. Publish to LiveKit with software-safe VP8 & maintain-framerate
           const pubs: LocalTrackPublication[] = [];
           const videoPub = await room.localParticipant.publishTrack(
             videoTrack,
@@ -657,7 +884,14 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           isPublishingRef.current = false;
         }
       },
-      [room, objectUrl, isActiveMode, streamQuality, stopBroadcast]
+      [
+        room,
+        objectUrl,
+        isActiveMode,
+        streamQuality,
+        stopBroadcast,
+        ensureSharedAudioPipeline,
+      ]
     );
 
     // Unpublish if host switches away from Local File mode
@@ -667,12 +901,36 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       }
     }, [isActiveMode, isBroadcasting, stopBroadcast]);
 
+    const cleanupCachedMedia = useCallback(() => {
+      for (const url of audioCacheRef.current.values()) {
+        URL.revokeObjectURL(url);
+      }
+      audioCacheRef.current.clear();
+      subCacheRef.current.clear();
+      activeSubCuesRef.current = [];
+      setActiveCueText("");
+      setAudioTracks([]);
+      setSubtitleTracks([]);
+      setActiveAudioIndex(0);
+      setActiveSubKey("off");
+      setExternalSubLabel(null);
+      if (altAudioRef.current) {
+        altAudioRef.current.pause();
+        altAudioRef.current.removeAttribute("src");
+        altAudioRef.current.load();
+      }
+      void import("@/lib/mediaTracks")
+        .then((m) => m.unmountMediaWorker())
+        .catch(() => {});
+    }, []);
+
     // Cleanup on unmount
     useEffect(() => {
       return () => {
         void stopBroadcast();
+        cleanupCachedMedia();
       };
-    }, [stopBroadcast]);
+    }, [stopBroadcast, cleanupCachedMedia]);
 
     useImperativeHandle(
       ref,
@@ -691,6 +949,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (!videoEl || !Number.isFinite(seconds)) return;
           try {
             videoEl.currentTime = seconds;
+            if (altAudioRef.current && activeAudioIndexRef.current > 0) {
+              altAudioRef.current.currentTime = seconds;
+            }
           } catch {
             // Ignore seek errors before metadata loads
           }
@@ -698,8 +959,15 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         setVolume: (vol: number) => {
           const clamped = Math.max(0, Math.min(1, vol));
           volumeRef.current = clamped;
-          if (videoRef.current) {
-            videoRef.current.volume = clamped;
+          const videoEl = videoRef.current;
+          const pipeline = videoEl ? videoAudioMap.get(videoEl) : undefined;
+          if (pipeline) {
+            pipeline.hostVolumeGain.gain.value = mutedRef.current ? 0 : clamped;
+          } else if (videoEl) {
+            videoEl.volume = clamped;
+            if (altAudioRef.current) {
+              altAudioRef.current.volume = clamped;
+            }
           }
           const audioTrack = remoteAudioTrackObjRef.current;
           if (audioTrack) {
@@ -708,8 +976,15 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         },
         setMuted: (muted: boolean) => {
           mutedRef.current = muted;
-          if (videoRef.current) {
-            videoRef.current.muted = muted;
+          const videoEl = videoRef.current;
+          const pipeline = videoEl ? videoAudioMap.get(videoEl) : undefined;
+          if (pipeline) {
+            pipeline.hostVolumeGain.gain.value = muted ? 0 : volumeRef.current;
+          } else if (videoEl) {
+            videoEl.muted = muted || activeAudioIndexRef.current > 0;
+            if (altAudioRef.current) {
+              altAudioRef.current.muted = muted;
+            }
           }
           const audioTrack = remoteAudioTrackObjRef.current;
           if (audioTrack) {
@@ -784,7 +1059,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           const targetTime =
             data.currentTime + (data.playing ? latencySeconds : 0);
 
-          // Guest receiving LiveKit stream: update progress bar state directly
           const videoEl = videoRef.current;
           if (!videoEl) {
             guestTimeRef.current = {
@@ -969,12 +1243,135 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       }
     }, [stopBroadcast]);
 
+    // Select an embedded audio track (0 = native <video> audio, >0 = FFmpeg extracted <audio>)
+    const handleSelectAudioTrack = async (track: AudioTrackInfo) => {
+      setShowAudioMenu(false);
+      const videoEl = videoRef.current;
+      const altEl = altAudioRef.current;
+      const file = selectedFileRef.current;
+      if (!videoEl || !altEl || !file) return;
+
+      if (track.audioIndex === 0) {
+        setActiveAudioIndex(0);
+        activeAudioIndexRef.current = 0;
+        const pipeline = await ensureSharedAudioPipeline();
+        if (pipeline) {
+          pipeline.videoGain.gain.value = 1;
+          pipeline.altGain.gain.value = 0;
+        } else {
+          videoEl.muted = mutedRef.current;
+        }
+        altEl.pause();
+        return;
+      }
+
+      const cacheKey = `${file.name}:${track.audioIndex}`;
+      let blobUrl = audioCacheRef.current.get(cacheKey);
+
+      if (!blobUrl) {
+        setIsExtractingAudio(true);
+        setCodecError(null);
+        try {
+          const { extractAudioTrack } = await import("@/lib/mediaTracks");
+          blobUrl = await extractAudioTrack(
+            file,
+            track.audioIndex,
+            track.codec
+          );
+          audioCacheRef.current.set(cacheKey, blobUrl);
+        } catch (err) {
+          setIsExtractingAudio(false);
+          setCodecError(
+            err instanceof Error
+              ? `Audio switch failed: ${err.message}`
+              : "Could not extract audio track."
+          );
+          return;
+        }
+        setIsExtractingAudio(false);
+      }
+
+      const pipeline = await ensureSharedAudioPipeline();
+      if (pipeline) {
+        pipeline.videoGain.gain.value = 0;
+        pipeline.altGain.gain.value = 1;
+      } else {
+        videoEl.muted = true;
+        altEl.volume = volumeRef.current;
+        altEl.muted = mutedRef.current;
+      }
+
+      setActiveAudioIndex(track.audioIndex);
+      activeAudioIndexRef.current = track.audioIndex;
+      altEl.src = blobUrl;
+      altEl.playbackRate = videoEl.playbackRate || 1;
+      altEl.currentTime = videoEl.currentTime || 0;
+      if (!videoEl.paused) {
+        safePlay(altEl);
+      }
+    };
+
+    // Select an embedded subtitle track
+    const handleSelectEmbeddedSubtitle = async (track: SubtitleTrackInfo) => {
+      if (!track.isTextSubtitle) return;
+      setShowSubMenu(false);
+      const file = selectedFileRef.current;
+      if (!file) return;
+
+      const key = `emb:${track.subIndex}`;
+      let cues = subCacheRef.current.get(key);
+      if (!cues) {
+        setIsExtractingSub(true);
+        setCodecError(null);
+        try {
+          const { extractEmbeddedSubtitle } = await import("@/lib/mediaTracks");
+          cues = await extractEmbeddedSubtitle(file, track.subIndex);
+          subCacheRef.current.set(key, cues);
+        } catch (err) {
+          setIsExtractingSub(false);
+          setCodecError(
+            err instanceof Error
+              ? `Subtitle load failed: ${err.message}`
+              : "Could not extract subtitle track."
+          );
+          return;
+        }
+        setIsExtractingSub(false);
+      }
+
+      activeSubCuesRef.current = cues;
+      setActiveSubKey(key);
+      const curTime = videoRef.current?.currentTime ?? 0;
+      setActiveCueText(findActiveCueText(cues, curTime));
+    };
+
+    // Load an external .srt / .vtt subtitle file
+    const handleExternalSubtitleFile = async (file: File) => {
+      setShowSubMenu(false);
+      try {
+        const text = await file.text();
+        const { parseSubtitles } = await import("@/lib/mediaTracks");
+        const cues = parseSubtitles(text);
+        const key = `ext:${file.name}`;
+        subCacheRef.current.set(key, cues);
+        activeSubCuesRef.current = cues;
+        setExternalSubLabel(file.name);
+        setActiveSubKey(key);
+        const curTime = videoRef.current?.currentTime ?? 0;
+        setActiveCueText(findActiveCueText(cues, curTime));
+      } catch {
+        setCodecError("Could not parse subtitle file.");
+      }
+    };
+
     const handleFile = (file: File) => {
       setCodecError(null);
+      void stopBroadcast();
+      cleanupCachedMedia();
+
       selectedFileRef.current = file;
       audioFixedRef.current = false;
       pendingRestoreRef.current = null;
-      void stopBroadcast();
 
       if (objectUrl) {
         URL.revokeObjectURL(objectUrl);
@@ -983,6 +1380,24 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       const url = URL.createObjectURL(file);
       setFileName(file.name);
       setObjectUrl(url);
+
+      // Non-blocking background track probe via WORKERFS
+      setIsProbingTracks(true);
+      void import("@/lib/mediaTracks")
+        .then((m) => m.probeMediaTracks(file))
+        .then((res) => {
+          if (selectedFileRef.current !== file) return;
+          setAudioTracks(res.audioTracks);
+          setSubtitleTracks(res.subtitleTracks);
+        })
+        .catch(() => {
+          // Ignore probe errors if file format lacks probeable headers
+        })
+        .finally(() => {
+          if (selectedFileRef.current === file) {
+            setIsProbingTracks(false);
+          }
+        });
     };
 
     const handleDrop = (e: React.DragEvent) => {
@@ -996,6 +1411,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
     const handleClearFile = () => {
       void stopBroadcast();
+      cleanupCachedMedia();
       selectedFileRef.current = null;
       audioFixedRef.current = false;
       pendingRestoreRef.current = null;
@@ -1010,18 +1426,35 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     };
 
     const handlePlay = () => {
+      if (altAudioRef.current && activeAudioIndexRef.current > 0) {
+        if (videoRef.current) {
+          altAudioRef.current.currentTime = videoRef.current.currentTime || 0;
+          altAudioRef.current.playbackRate = videoRef.current.playbackRate || 1;
+        }
+        safePlay(altAudioRef.current);
+      }
       if (isRemoteRef.current) return;
       setPlaying(true);
       broadcastEvent("play", { playing: true });
     };
 
     const handlePause = () => {
+      if (altAudioRef.current) {
+        altAudioRef.current.pause();
+      }
       if (isRemoteRef.current) return;
       setPlaying(false);
       broadcastEvent("pause", { playing: false });
     };
 
     const handleSeeked = () => {
+      if (
+        altAudioRef.current &&
+        activeAudioIndexRef.current > 0 &&
+        videoRef.current
+      ) {
+        altAudioRef.current.currentTime = videoRef.current.currentTime || 0;
+      }
       if (isRemoteRef.current) return;
       broadcastEvent("seek");
     };
@@ -1060,7 +1493,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           await videoEl.requestPictureInPicture();
         }
       } catch {
-        // Ignore PiP errors if browser blocks or video isn't ready
+        // Ignore PiP errors
       }
     };
 
@@ -1072,9 +1505,28 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           isFullscreen ? "h-full" : "lg:h-full"
         }`}
       >
+        {/* Hidden alt audio track element for multi-audio switching */}
+        <audio ref={altAudioRef} className="hidden" />
+
+        {/* Hidden external subtitle file input */}
+        <input
+          ref={subFileInputRef}
+          type="file"
+          accept=".srt,.vtt"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void handleExternalSubtitleFile(file);
+          }}
+          className="hidden"
+        />
+
         {/* Top Toolbar (hidden in fullscreen) */}
         {!isFullscreen && (
-          <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-2.5 py-1 text-xs lg:px-4 lg:py-2">
+          <div
+            ref={toolbarPopoverRef}
+            className="relative z-40 flex flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-2.5 py-1 text-xs lg:px-4 lg:py-2"
+          >
             <div className="flex min-w-0 flex-1 items-center gap-1.5 lg:gap-2">
               <FileVideo className="h-4 w-4 shrink-0 text-amber-500" />
               <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
@@ -1130,6 +1582,203 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
               {objectUrl && (
                 <>
+                  {/* Audio Track Switcher Button + Popover */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAudioMenu((p) => !p);
+                        setShowSubMenu(false);
+                      }}
+                      title="Audio Track"
+                      aria-label="Audio Track"
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-xl border p-1.5 text-[11px] font-medium transition ${
+                        activeAudioIndex > 0 || showAudioMenu
+                          ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                          : "border-white/10 bg-[#1A1B21] text-zinc-300 hover:bg-zinc-800"
+                      }`}
+                    >
+                      {isProbingTracks || isExtractingAudio ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                      ) : (
+                        <AudioLines className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+
+                    {showAudioMenu && (
+                      <div className="absolute right-0 top-full z-50 mt-1.5 w-60 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 shadow-2xl">
+                        <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                          <span>Audio Tracks</span>
+                          {isProbingTracks && (
+                            <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                          )}
+                        </div>
+                        {audioTracks.length === 0 ? (
+                          <p className="px-2 py-1.5 text-[11px] text-zinc-400">
+                            {isProbingTracks
+                              ? "Scanning audio tracks..."
+                              : "Default audio track"}
+                          </p>
+                        ) : (
+                          audioTracks.map((t) => {
+                            const isActive = activeAudioIndex === t.audioIndex;
+                            const label = `${t.audioIndex + 1}. ${formatLangLabel(
+                              t.lang
+                            )} • ${t.codec.toUpperCase()}`;
+                            return (
+                              <button
+                                key={t.audioIndex}
+                                type="button"
+                                onClick={() => void handleSelectAudioTrack(t)}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                  isActive
+                                    ? "bg-amber-500/20 font-semibold text-amber-200"
+                                    : "text-zinc-200 hover:bg-white/10"
+                                }`}
+                              >
+                                <span className="truncate">
+                                  {t.title ? `${label} (${t.title})` : label}
+                                </span>
+                                {isActive && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Subtitles Button + Popover */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSubMenu((p) => !p);
+                        setShowAudioMenu(false);
+                      }}
+                      title="Subtitles"
+                      aria-label="Subtitles"
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-xl border p-1.5 text-[11px] font-medium transition ${
+                        activeSubKey !== "off" || showSubMenu
+                          ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                          : "border-white/10 bg-[#1A1B21] text-zinc-300 hover:bg-zinc-800"
+                      }`}
+                    >
+                      {isExtractingSub ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                      ) : (
+                        <Captions className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+
+                    {showSubMenu && (
+                      <div className="absolute right-0 top-full z-50 mt-1.5 w-64 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 shadow-2xl">
+                        <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                          <span>Subtitles</span>
+                          {isProbingTracks && (
+                            <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            activeSubCuesRef.current = [];
+                            setActiveSubKey("off");
+                            setActiveCueText("");
+                            setShowSubMenu(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                            activeSubKey === "off"
+                              ? "bg-amber-500/20 font-semibold text-amber-200"
+                              : "text-zinc-200 hover:bg-white/10"
+                          }`}
+                        >
+                          <span>Off</span>
+                          {activeSubKey === "off" && (
+                            <Check className="h-3.5 w-3.5 text-amber-400" />
+                          )}
+                        </button>
+
+                        {subtitleTracks.map((t) => {
+                          const key = `emb:${t.subIndex}`;
+                          const isActive = activeSubKey === key;
+                          const label = `${t.subIndex + 1}. ${formatLangLabel(
+                            t.lang
+                          )}${t.title ? ` (${t.title})` : ""}`;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              disabled={!t.isTextSubtitle}
+                              onClick={() =>
+                                void handleSelectEmbeddedSubtitle(t)
+                              }
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                !t.isTextSubtitle
+                                  ? "cursor-not-allowed text-zinc-500 opacity-60"
+                                  : isActive
+                                  ? "bg-amber-500/20 font-semibold text-amber-200"
+                                  : "text-zinc-200 hover:bg-white/10"
+                              }`}
+                            >
+                              <span className="truncate">
+                                {t.isTextSubtitle
+                                  ? label
+                                  : `${label} — Image sub (not supported)`}
+                              </span>
+                              {isActive && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                              )}
+                            </button>
+                          );
+                        })}
+
+                        {externalSubLabel && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const key = `ext:${externalSubLabel}`;
+                              const cues = subCacheRef.current.get(key) ?? [];
+                              activeSubCuesRef.current = cues;
+                              setActiveSubKey(key);
+                              setActiveCueText(
+                                findActiveCueText(
+                                  cues,
+                                  videoRef.current?.currentTime ?? 0
+                                )
+                              );
+                              setShowSubMenu(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                              activeSubKey === `ext:${externalSubLabel}`
+                                ? "bg-amber-500/20 font-semibold text-amber-200"
+                                : "text-zinc-200 hover:bg-white/10"
+                            }`}
+                          >
+                            <span className="truncate">{externalSubLabel}</span>
+                            {activeSubKey === `ext:${externalSubLabel}` && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                            )}
+                          </button>
+                        )}
+
+                        <div className="my-1 h-px bg-white/[0.08]" />
+
+                        <button
+                          type="button"
+                          onClick={() => subFileInputRef.current?.click()}
+                          className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-amber-400 transition hover:bg-white/10"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          <span>+ Load .srt / .vtt file</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
                   {isHost && room && room.state === ConnectionState.Connected && (
                     <>
                       <button
@@ -1347,6 +1996,27 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                   : 0;
                 onTimeUpdate?.(cur, dur);
 
+                // Sync altAudioEl drift (> 0.25s)
+                const altEl = altAudioRef.current;
+                if (
+                  altEl &&
+                  activeAudioIndexRef.current > 0 &&
+                  !videoEl.paused
+                ) {
+                  if (altEl.paused) {
+                    altEl.currentTime = cur;
+                    safePlay(altEl);
+                  } else if (Math.abs((altEl.currentTime || 0) - cur) > 0.25) {
+                    altEl.currentTime = cur;
+                  }
+                }
+
+                // Update host subtitle overlay only when cue text actually changes
+                if (activeSubCuesRef.current.length > 0) {
+                  const cue = findActiveCueText(activeSubCuesRef.current, cur);
+                  setActiveCueText((prev) => (prev === cue ? prev : cue));
+                }
+
                 const now = Date.now();
                 if (!videoEl.paused && now - lastProgressSentRef.current > 1000) {
                   lastProgressSentRef.current = now;
@@ -1360,6 +2030,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 if (
                   !videoEl.paused &&
                   cur > 1.5 &&
+                  activeAudioIndexRef.current === 0 &&
                   !audioFixedRef.current &&
                   !isTranscodingRef.current &&
                   typeof videoEl.webkitAudioDecodedByteCount === "number" &&
@@ -1460,7 +2131,18 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             </div>
           )}
 
-          {/* True-centered Play/Pause Flash & Fullscreen Center Overlay (scoped strictly to video stage) */}
+          {/* Host Subtitle Overlay (rendered cleanly above bottom control bar) */}
+          {objectUrl && activeCueText && (
+            <div
+              className={`pointer-events-none absolute left-1/2 z-20 max-w-[88%] -translate-x-1/2 whitespace-pre-line rounded-lg bg-black/75 px-3 py-1.5 text-center text-xs font-semibold leading-snug text-white shadow-lg backdrop-blur-sm sm:text-sm ${
+                isFullscreen ? "bottom-16" : "bottom-3 lg:bottom-14"
+              }`}
+            >
+              {activeCueText}
+            </div>
+          )}
+
+          {/* True-centered Play/Pause Flash & Fullscreen Center Overlay */}
           {objectUrl && centerFlash && !showCenterControls && (
             <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-full border border-white/15 bg-[#14151A]/85 text-white shadow-2xl backdrop-blur-md">
