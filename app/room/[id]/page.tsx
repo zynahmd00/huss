@@ -44,6 +44,7 @@ import {
   Copy,
   FileVideo,
   Film,
+  FlipHorizontal2,
   Lock,
   Maximize2,
   MessageSquare,
@@ -243,7 +244,9 @@ function ParticipantAvatarTile({
       (localParticipant?.identity &&
         participant.identity === localParticipant.identity)
   );
-  const mirrorSign = isSelf ? -1 : 1;
+  const [mirrorOverride, setMirrorOverride] = useState<boolean | null>(null);
+  const isMirrored = mirrorOverride !== null ? mirrorOverride : isSelf;
+  const mirrorSign = isMirrored ? -1 : 1;
   const meta = parseParticipantMetadata(participant.metadata);
   const displayName =
     meta.displayName || participant.name || participant.identity || "Guest";
@@ -262,7 +265,7 @@ function ParticipantAvatarTile({
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
 
-    const sampleFractions = [0.15, 0.3, 0.5, 0.7, 0.85];
+    const sampleFractions = [0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88];
     let currentZoom = 1;
     let observedVideo: HTMLVideoElement | null = null;
 
@@ -274,8 +277,8 @@ function ParticipantAvatarTile({
       video.style.setProperty("max-width", "none", "important");
       video.style.setProperty("max-height", "none", "important");
       video.style.setProperty("object-fit", "cover", "important");
-      video.style.setProperty("object-position", "center 22%", "important");
-      video.style.setProperty("transform-origin", "center 28%", "important");
+      video.style.setProperty("object-position", "center 20%", "important");
+      video.style.setProperty("transform-origin", "center 25%", "important");
       video.style.setProperty(
         "transform",
         `scaleX(${mirrorSign}) scale(${zoom})`,
@@ -299,6 +302,14 @@ function ParticipantAvatarTile({
         return;
       }
 
+      const videoAspect = video.videoWidth / Math.max(1, video.videoHeight);
+      // Native vertical/portrait or square streams already fill via object-fit: cover
+      if (videoAspect < 1.15) {
+        currentZoom = 1;
+        applyVideoStyles(video, 1);
+        return;
+      }
+
       const cw = 96;
       const ch = Math.max(
         16,
@@ -317,16 +328,16 @@ function ParticipantAvatarTile({
         return;
       }
 
-      const isStudioBlack = (x: number, y: number) => {
+      const isBlackBarPixel = (x: number, y: number) => {
         const idx = (y * cw + x) * 4;
-        return data[idx] <= 28 && data[idx + 1] <= 28 && data[idx + 2] <= 28;
+        return data[idx] <= 16 && data[idx + 1] <= 16 && data[idx + 2] <= 16;
       };
 
       const sampleRows = sampleFractions.map((f) =>
         Math.min(ch - 1, Math.floor(ch * f))
       );
       const isBlackColumn = (x: number) =>
-        sampleRows.every((y) => isStudioBlack(x, y));
+        sampleRows.every((y) => isBlackBarPixel(x, y));
 
       let leftBars = 0;
       while (leftBars < cw && isBlackColumn(leftBars)) {
@@ -340,29 +351,13 @@ function ParticipantAvatarTile({
         rightBars += 1;
       }
 
-      const sampleCols = sampleFractions.map((f) =>
-        Math.min(cw - 1, Math.floor(cw * f))
-      );
-      const isBlackRow = (y: number) =>
-        sampleCols.every((x) => isStudioBlack(x, y));
-
-      let topBars = 0;
-      while (topBars < ch && isBlackRow(topBars)) {
-        topBars += 1;
-      }
-      let bottomBars = 0;
-      while (bottomBars < ch - topBars && isBlackRow(ch - 1 - bottomBars)) {
-        bottomBars += 1;
-      }
-
       const boxAspect =
         currentTile.clientWidth / Math.max(1, currentTile.clientHeight);
-      const videoAspect = video.videoWidth / video.videoHeight;
-
       const contentWidthRatio = (cw - leftBars - rightBars) / cw;
-      let zoomX = 1;
+      let zoom = 1;
       if (
-        (leftBars > 0 || rightBars > 0) &&
+        leftBars / cw >= 0.12 &&
+        rightBars / cw >= 0.12 &&
         Math.abs(leftBars - rightBars) <= 8 &&
         contentWidthRatio >= 0.25
       ) {
@@ -370,26 +365,10 @@ function ParticipantAvatarTile({
         const visibleContentWidthFraction =
           contentWidthRatio * renderedWidthRatio;
         if (visibleContentWidthFraction < 0.97) {
-          zoomX = Math.min(2.6, (1 / visibleContentWidthFraction) * 1.03);
+          zoom = Math.min(2.2, (1 / visibleContentWidthFraction) * 1.02);
         }
       }
 
-      const contentHeightRatio = (ch - topBars - bottomBars) / ch;
-      let zoomY = 1;
-      if (
-        (topBars > 0 || bottomBars > 0) &&
-        Math.abs(topBars - bottomBars) <= 8 &&
-        contentHeightRatio >= 0.25
-      ) {
-        const renderedHeightRatio = Math.max(1, boxAspect / videoAspect);
-        const visibleContentHeightFraction =
-          contentHeightRatio * renderedHeightRatio;
-        if (visibleContentHeightFraction < 0.97) {
-          zoomY = Math.min(2.6, (1 / visibleContentHeightFraction) * 1.03);
-        }
-      }
-
-      const zoom = Math.max(1, zoomX, zoomY);
       currentZoom = zoom;
       applyVideoStyles(video, zoom);
     };
@@ -461,13 +440,30 @@ function ParticipantAvatarTile({
         </div>
       )}
 
+      {hasLiveVideo && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setMirrorOverride((prev) => !(prev !== null ? prev : isSelf));
+          }}
+          title={isMirrored ? "Un-mirror camera" : "Mirror camera"}
+          aria-label={isMirrored ? "Un-mirror camera" : "Mirror camera"}
+          className="absolute left-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/50 text-zinc-200 backdrop-blur-md transition hover:bg-black/75"
+        >
+          <FlipHorizontal2 className="h-3.5 w-3.5" />
+        </button>
+      )}
+
       {participant.isLocal && onEditOwnProfile && (
         <button
           type="button"
           onClick={onEditOwnProfile}
           title="Edit profile"
           aria-label="Edit your profile"
-          className="absolute left-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 text-zinc-200 opacity-80 backdrop-blur-md transition hover:border-[var(--huss-accent)]/50 hover:text-[var(--huss-accent-light)] sm:opacity-0 sm:group-hover:opacity-100"
+          className={`absolute top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 text-zinc-200 opacity-80 backdrop-blur-md transition hover:border-[var(--huss-accent)]/50 hover:text-[var(--huss-accent-light)] sm:opacity-0 sm:group-hover:opacity-100 ${
+            hasLiveVideo ? "left-11" : "left-2.5"
+          }`}
         >
           <Pencil className="h-3 w-3" />
         </button>
