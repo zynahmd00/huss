@@ -379,6 +379,10 @@ export async function extractAudioTrack(
         const copyOut = `track_${audioIndex}.${copyExt}`;
         try {
           const code = await ffmpeg.exec([
+            "-discard:v",
+            "all",
+            "-discard:s",
+            "all",
             "-i",
             inputPath,
             "-vn",
@@ -412,6 +416,10 @@ export async function extractAudioTrack(
       }
       const aacOut = `track_${audioIndex}.m4a`;
       const code = await ffmpeg.exec([
+        "-discard:v",
+        "all",
+        "-discard:s",
+        "all",
         "-i",
         inputPath,
         "-vn",
@@ -420,10 +428,14 @@ export async function extractAudioTrack(
         `0:a:${audioIndex}`,
         "-ac",
         "2",
+        "-ar",
+        "44100",
         "-c:a",
         "aac",
+        "-aac_coder",
+        "fast",
         "-b:a",
-        "192k",
+        "128k",
         "-y",
         aacOut,
       ]);
@@ -475,6 +487,10 @@ export async function repairAudioTrack(
 
     try {
       const code = await ffmpeg.exec([
+        "-discard:v",
+        "all",
+        "-discard:s",
+        "all",
         "-i",
         inputPath,
         "-vn",
@@ -483,10 +499,14 @@ export async function repairAudioTrack(
         `0:a:${audioIndex}`,
         "-ac",
         "2",
+        "-ar",
+        "44100",
         "-c:a",
         "aac",
+        "-aac_coder",
+        "fast",
         "-b:a",
-        "192k",
+        "128k",
         "-y",
         outName,
       ]);

@@ -203,6 +203,14 @@ const UNSUPPORTED_AUDIO_CODECS = new Set([
   "mlp",
 ]);
 
+const CHROME_NATIVE_AUDIO_CODECS = new Set([
+  "aac",
+  "mp3",
+  "opus",
+  "vorbis",
+  "flac",
+]);
+
 function isUnsupportedAudioCodec(codec: string): boolean {
   const c = codec.toLowerCase();
   return UNSUPPORTED_AUDIO_CODECS.has(c) || c.startsWith("pcm_");
@@ -1139,6 +1147,16 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       [ensureSharedAudioPipeline]
     );
 
+    const handleCancelAudioFix = useCallback(() => {
+      mediaJobGenRef.current += 1;
+      void import("@/lib/mediaTracks")
+        .then((m) => m.cancelAndResetMediaTracks())
+        .catch(() => {});
+      isTranscodingRef.current = false;
+      setIsTranscoding(false);
+      setAudioFixProgress(0);
+    }, []);
+
     const repairAudioWithFFmpeg = useCallback(async () => {
       const file = selectedFileRef.current;
       const targetIndex = activeAudioIndexRef.current;
@@ -1992,73 +2010,127 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           (isTranscoding ||
             audioReadyBanner ||
             unsupportedCodecPrompt ||
-            mobileLargeFileHint) && (
-            <div className="flex flex-col border-b border-white/[0.08] bg-[#121317]">
-              {(isTranscoding || audioReadyBanner || unsupportedCodecPrompt) && (
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-100">
-                  <div className="flex items-center gap-2">
-                    {isTranscoding ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
-                        <span>
-                          Preparing audio… {audioFixProgress}%
-                        </span>
-                      </>
-                    ) : audioReadyBanner ? (
-                      <span className="font-medium text-emerald-300">
-                        Audio ready
-                      </span>
-                    ) : (
-                      <>
-                        <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                        <span>
-                          Dolby / DTS audio detected (
-                          {unsupportedCodecPrompt!.codec.toUpperCase()}) — tap
-                          Fix Audio (~20s) to enable sound
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {!isTranscoding &&
-                      !audioReadyBanner &&
-                      unsupportedCodecPrompt && (
+            mobileLargeFileHint) && (() => {
+            const nativeAltTrack = unsupportedCodecPrompt
+              ? audioTracks.find(
+                  (t) =>
+                    t.audioIndex !== unsupportedCodecPrompt.audioIndex &&
+                    CHROME_NATIVE_AUDIO_CODECS.has(t.codec.toLowerCase())
+                )
+              : undefined;
+            const isMobileDevice =
+              typeof window !== "undefined" &&
+              window.matchMedia("(pointer: coarse)").matches;
+
+            return (
+              <div className="flex flex-col border-b border-white/[0.08] bg-[#121317]">
+                {(isTranscoding || audioReadyBanner || unsupportedCodecPrompt) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-100">
+                    <div className="flex items-center gap-2">
+                      {isTranscoding ? (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => void repairAudioWithFFmpeg()}
-                            className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
-                          >
-                            Fix Audio
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setUnsupportedCodecPrompt(null)}
-                            aria-label="Dismiss audio prompt"
-                            className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+                          <span>Preparing audio… {audioFixProgress}%</span>
+                        </>
+                      ) : audioReadyBanner ? (
+                        <span className="font-medium text-emerald-300">
+                          Audio ready
+                        </span>
+                      ) : nativeAltTrack ? (
+                        <>
+                          <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          <span>
+                            Dolby audio (
+                            {unsupportedCodecPrompt!.codec.toUpperCase()})
+                            isn&apos;t supported in browsers — switch to Track{" "}
+                            {nativeAltTrack.audioIndex + 1} (
+                            {formatLangLabel(nativeAltTrack.lang)}) for instant
+                            sound, or convert this track
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          <span>
+                            {isMobileDevice
+                              ? `Dolby / DTS audio detected (${unsupportedCodecPrompt!.codec.toUpperCase()}) — mobile conversion takes ~3–5 mins (or ~20s on PC)`
+                              : `Dolby / DTS audio detected (${unsupportedCodecPrompt!.codec.toUpperCase()}) — tap Fix Audio (~15–30s) to enable sound`}
+                          </span>
                         </>
                       )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {isTranscoding ? (
+                        <button
+                          type="button"
+                          onClick={handleCancelAudioFix}
+                          className="rounded-lg border border-white/15 bg-zinc-900/80 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                      ) : (
+                        !audioReadyBanner &&
+                        unsupportedCodecPrompt && (
+                          <>
+                            {nativeAltTrack ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleSelectAudioTrack(nativeAltTrack)
+                                  }
+                                  className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                                >
+                                  Switch to Track{" "}
+                                  {nativeAltTrack.audioIndex + 1}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void repairAudioWithFFmpeg()}
+                                  className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25"
+                                >
+                                  Convert
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void repairAudioWithFFmpeg()}
+                                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                              >
+                                Fix Audio
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setUnsupportedCodecPrompt(null)}
+                              aria-label="Dismiss audio prompt"
+                              className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        )
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
-              {mobileLargeFileHint && (
-                <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] bg-zinc-900/70 px-3 py-1 text-[11px] text-zinc-300">
-                  <span>{mobileLargeFileHint}</span>
-                  <button
-                    type="button"
-                    onClick={() => setMobileLargeFileHint(null)}
-                    aria-label="Dismiss large file hint"
-                    className="rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+                {mobileLargeFileHint && (
+                  <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] bg-zinc-900/70 px-3 py-1 text-[11px] text-zinc-300">
+                    <span>{mobileLargeFileHint}</span>
+                    <button
+                      type="button"
+                      onClick={() => setMobileLargeFileHint(null)}
+                      aria-label="Dismiss large file hint"
+                      className="rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
         {/* Stage Area */}
         <div
@@ -2082,9 +2154,16 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           )}
 
           {Boolean(fileName && objectUrl) && isTranscoding && (
-            <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-500/35 bg-[#121317]/90 px-3.5 py-1.5 text-xs font-medium text-amber-200 shadow-xl backdrop-blur-md">
+            <div className="absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-amber-500/35 bg-[#121317]/95 px-3.5 py-1.5 text-xs font-medium text-amber-200 shadow-xl backdrop-blur-md">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
               <span>Fixing audio compatibility... {audioFixProgress}%</span>
+              <button
+                type="button"
+                onClick={handleCancelAudioFix}
+                className="rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-white/20"
+              >
+                Cancel
+              </button>
             </div>
           )}
 
