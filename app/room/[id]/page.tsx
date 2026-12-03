@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { RealtimeChannel } from "@supabase/supabase-js";
@@ -61,6 +62,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Unlock,
   Users,
   Video,
   VideoOff,
@@ -100,13 +102,25 @@ function formatDuration(totalSeconds: number): string {
   return `${minutes}:${paddedSec}`;
 }
 
+function isTypingInInput(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof HTMLElement)) return false;
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
 interface TheaterContentProps {
   roomId: string;
+  userId: string;
   profile: UserProfile;
   onUpdateProfile: (next: UserProfile) => void;
   isHost: boolean;
   isLocked?: boolean;
   roomPin?: string | null;
+  onPinUpdated: (isLocked: boolean, pin: string | null) => void;
   hasLiveKit: boolean;
   liveKitError: string | null;
   onDismissLiveKitError: () => void;
@@ -693,11 +707,13 @@ function FullscreenMessageToast({
 
 function TheaterContent({
   roomId,
+  userId,
   profile,
   onUpdateProfile,
   isHost,
   isLocked = false,
   roomPin = null,
+  onPinUpdated,
   hasLiveKit,
   liveKitError,
   onDismissLiveKitError,
@@ -721,6 +737,12 @@ function TheaterContent({
   const [copied, setCopied] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showPinModal, setShowPinModal] = useState(false);
+  const [pinModalInput, setPinModalInput] = useState("");
+  const [pinModalError, setPinModalError] = useState<string | null>(null);
+  const [pinModalSaving, setPinModalSaving] = useState(false);
+  const [pinToast, setPinToast] = useState<string | null>(null);
+  const [isPointerOverUi, setIsPointerOverUi] = useState(false);
   const [fullscreenToast, setFullscreenToast] =
     useState<IncomingChatToast | null>(null);
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
@@ -749,7 +771,10 @@ function TheaterContent({
   const skipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pinToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFullscreenChatOpenRef = useRef(false);
+  const isPointerOverUiRef = useRef(false);
+  const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const stageModeRef = useRef<StageMode>(stageMode);
   const stageChannelRef = useRef<RealtimeChannel | null>(null);
   const isHostRef = useRef(isHost);
@@ -900,12 +925,18 @@ function TheaterContent({
   }, []);
 
   const scheduleHideControls = useCallback(
-    (currentlyPlaying: boolean, delayMs = 2500) => {
+    (currentlyPlaying: boolean, delayMs = 3000) => {
       if (hideTimerRef.current) {
         clearTimeout(hideTimerRef.current);
       }
+      if (isFullscreenChatOpenRef.current || isPointerOverUiRef.current) {
+        return;
+      }
       if (currentlyPlaying || isFullscreen) {
         hideTimerRef.current = setTimeout(() => {
+          if (isFullscreenChatOpenRef.current || isPointerOverUiRef.current) {
+            return;
+          }
           setControlsVisible(false);
         }, delayMs);
       }
@@ -920,12 +951,18 @@ function TheaterContent({
       if (skipTimerRef.current) clearTimeout(skipTimerRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (pinToastTimerRef.current) clearTimeout(pinToastTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
     isFullscreenChatOpenRef.current = isFullscreenChatOpen;
-  }, [isFullscreenChatOpen]);
+    if (isFullscreenChatOpen) {
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    } else if (isFullscreen) {
+      scheduleHideControls(isActivePlaying, 3000);
+    }
+  }, [isFullscreenChatOpen, isFullscreen, isActivePlaying, scheduleHideControls]);
 
   const handleIncomingMessage = useCallback((msg: IncomingChatToast) => {
     const doc = document as Document & {
@@ -1035,11 +1072,22 @@ function TheaterContent({
     }, 500);
   }, []);
 
-  const handleStageActivity = useCallback(() => {
-    if (isFullscreen) return;
-    setControlsVisible(true);
-    scheduleHideControls(isActivePlaying, 2500);
-  }, [isFullscreen, isActivePlaying, scheduleHideControls]);
+  const handleStageActivity = useCallback(
+    (e?: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) => {
+      if (e && isFullscreen) {
+        const prev = lastMousePosRef.current;
+        const dx = prev ? Math.abs(e.clientX - prev.x) : 999;
+        const dy = prev ? Math.abs(e.clientY - prev.y) : 999;
+        lastMousePosRef.current = { x: e.clientX, y: e.clientY };
+        if (dx <= 2 && dy <= 2) {
+          return;
+        }
+      }
+      setControlsVisible(true);
+      scheduleHideControls(isActivePlaying, isFullscreen ? 3000 : 2500);
+    },
+    [isFullscreen, isActivePlaying, scheduleHideControls]
+  );
 
   const handleToggleFullscreen = async () => {
     try {
@@ -1171,6 +1219,70 @@ function TheaterContent({
     }
   };
 
+  const showPinConfirmation = useCallback((msg: string) => {
+    if (pinToastTimerRef.current) clearTimeout(pinToastTimerRef.current);
+    setPinToast(msg);
+    pinToastTimerRef.current = setTimeout(() => {
+      setPinToast(null);
+    }, 3000);
+  }, []);
+
+  const handleOpenPinModal = () => {
+    setPinModalInput(roomPin ?? "");
+    setPinModalError(null);
+    setShowPinModal(true);
+  };
+
+  const handleSaveRoomPin = async (nextPin: string | null) => {
+    if (pinModalSaving) return;
+    const cleaned = nextPin === null ? "" : nextPin.trim();
+    if (cleaned && !/^\d{4}$/.test(cleaned)) {
+      setPinModalError("PIN must be exactly 4 digits.");
+      return;
+    }
+
+    setPinModalSaving(true);
+    setPinModalError(null);
+    try {
+      const res = await fetch("/api/livekit", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          room: roomId,
+          userId,
+          pin: cleaned || null,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        isLocked?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setPinModalError(data.error ?? "Could not update room PIN.");
+        return;
+      }
+
+      try {
+        if (cleaned) {
+          sessionStorage.setItem(`huss_pin_${roomId}`, cleaned);
+        } else {
+          sessionStorage.removeItem(`huss_pin_${roomId}`);
+        }
+      } catch {
+        // Ignore sessionStorage errors
+      }
+
+      onPinUpdated(Boolean(data.isLocked), cleaned || null);
+      setShowPinModal(false);
+      showPinConfirmation(cleaned ? "4-digit PIN saved" : "Room PIN removed");
+    } catch {
+      setPinModalError("Failed to update room PIN.");
+    } finally {
+      setPinModalSaving(false);
+    }
+  };
+
   const handleTogglePlay = useCallback(() => {
     if (stageModeRef.current === "link") {
       linkPlayerRef.current?.togglePlay();
@@ -1294,13 +1406,9 @@ function TheaterContent({
     if (!isHost) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
+        isTypingInInput(e.target) ||
+        isTypingInInput(document.activeElement)
       ) {
         return;
       }
@@ -1531,6 +1639,27 @@ function TheaterContent({
             <span>Theater</span>
           </button>
 
+          {isHost && (
+            <button
+              type="button"
+              onClick={handleOpenPinModal}
+              title={isLocked ? "Manage Room PIN" : "Set Room PIN"}
+              aria-label="Room PIN"
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                isLocked
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                  : "border-white/10 bg-[#1D1E24] text-zinc-300 hover:bg-[#25262E]"
+              }`}
+            >
+              {isLocked ? (
+                <Lock className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <Unlock className="h-3.5 w-3.5 text-zinc-400" />
+              )}
+              <span>PIN</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleCopyInvite}
@@ -1569,29 +1698,50 @@ function TheaterContent({
             </span>
           </Link>
 
-          <button
-            type="button"
-            onClick={handleCopyInvite}
-            title="Copy Invite Link"
-            aria-label="Copy Invite Link"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400"
-          >
-            {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5" />
-                <span>Copied</span>
-              </>
-            ) : (
-              <>
-                {isLocked && roomPin ? (
-                  <Lock className="h-3.5 w-3.5" />
+          <div className="flex items-center gap-1.5">
+            {isHost && (
+              <button
+                type="button"
+                onClick={handleOpenPinModal}
+                title={isLocked ? "Manage Room PIN" : "Set Room PIN"}
+                aria-label="Room PIN"
+                className={`inline-flex shrink-0 items-center justify-center rounded-xl border p-1.5 text-xs transition ${
+                  isLocked
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                    : "border-white/10 bg-[#141417] text-zinc-400"
+                }`}
+              >
+                {isLocked ? (
+                  <Lock className="h-3.5 w-3.5 text-amber-400" />
                 ) : (
-                  <Copy className="h-3.5 w-3.5" />
+                  <Unlock className="h-3.5 w-3.5" />
                 )}
-                <span>Invite</span>
-              </>
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={handleCopyInvite}
+              title="Copy Invite Link"
+              aria-label="Copy Invite Link"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3.5 w-3.5" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  {isLocked && roomPin ? (
+                    <Lock className="h-3.5 w-3.5" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>Invite</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Second Row: 3-column centered layout (hidden when chat/keyboard expanded on mobile) */}
@@ -1771,12 +1921,20 @@ function TheaterContent({
             {/* Cinema Stage Container */}
             <div
               ref={stageContainerRef}
+              onPointerMove={handleStageActivity}
               onMouseMove={handleStageActivity}
-              onMouseEnter={handleStageActivity}
+              onMouseEnter={() => handleStageActivity()}
               onClick={handleStageClick}
               className={`relative overflow-hidden bg-[#050507] transition-all duration-200 ${
                 isFullscreen
-                  ? `h-full w-full ${!controlsVisible ? "cursor-none" : ""}`
+                  ? `h-full w-full ${
+                      isActivePlaying &&
+                      !controlsVisible &&
+                      !isFullscreenChatOpen &&
+                      !isPointerOverUi
+                        ? "cursor-none"
+                        : "cursor-auto"
+                    }`
                   : effectiveChatExpanded
                   ? "max-h-[128px] w-full lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
                   : "h-auto w-full lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
@@ -1869,6 +2027,7 @@ function TheaterContent({
             <FullscreenChatOverlay
               isFullscreen={isFullscreen}
               isOpen={isFullscreenChatOpen}
+              showTogglePill={showOverlayBar}
               unreadCount={fullscreenUnreadCount}
               username={username}
               avatar={profile.avatar}
@@ -1882,6 +2041,16 @@ function TheaterContent({
                 setIsFullscreenChatOpen(true);
               }}
               onClose={() => setIsFullscreenChatOpen(false)}
+              onPointerHoverChange={(hovering) => {
+                isPointerOverUiRef.current = hovering;
+                setIsPointerOverUi(hovering);
+                if (hovering) {
+                  if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+                  setControlsVisible(true);
+                } else if (isFullscreen) {
+                  scheduleHideControls(isActivePlaying, 3000);
+                }
+              }}
             />
 
             {/* Host Double-Tap -10s / +10s Visual Feedback */}
@@ -1920,15 +2089,20 @@ function TheaterContent({
                   }
                 }}
                 onMouseEnter={() => {
-                  if (isFullscreen) return;
+                  isPointerOverUiRef.current = true;
+                  setIsPointerOverUi(true);
                   if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
                   setControlsVisible(true);
                 }}
                 onMouseLeave={() => {
-                  if (isFullscreen) return;
-                  scheduleHideControls(isActivePlaying, 2500);
+                  isPointerOverUiRef.current = false;
+                  setIsPointerOverUi(false);
+                  scheduleHideControls(
+                    isActivePlaying,
+                    isFullscreen ? 3000 : 2500
+                  );
                 }}
-                className={`absolute bottom-3 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 items-center gap-3 rounded-2xl border border-white/15 bg-[#1A1815]/80 px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-all duration-300 ${
+                className={`absolute bottom-3 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 cursor-auto items-center gap-3 rounded-2xl border border-white/15 bg-[#1A1815]/80 px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-all duration-300 ${
                   isFullscreen ? "flex" : "hidden lg:flex"
                 } ${
                   showOverlayBar
@@ -2348,6 +2522,122 @@ function TheaterContent({
           onSave={handleProfileSave}
         />
       )}
+
+      {showPinModal &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            onClick={() => setShowPinModal(false)}
+            className="fixed inset-0 z-[75] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-3xl border border-white/15 bg-[#121317] p-5 text-zinc-100 shadow-[0_20px_60px_rgba(0,0,0,0.75)]"
+            >
+              <div className="mb-4 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`flex h-9 w-9 items-center justify-center rounded-xl border ${
+                      isLocked
+                        ? "border-amber-500/35 bg-amber-500/15 text-amber-400"
+                        : "border-white/10 bg-[#1A1B21] text-zinc-300"
+                    }`}
+                  >
+                    {isLocked ? (
+                      <Lock className="h-4 w-4" />
+                    ) : (
+                      <Unlock className="h-4 w-4" />
+                    )}
+                  </div>
+                  <div>
+                    <h2 className="font-heading text-sm font-semibold text-white">
+                      Room PIN
+                    </h2>
+                    <p className="text-[11px] text-zinc-400">
+                      {isLocked
+                        ? roomPin
+                          ? `Room Locked • Current PIN: ${roomPin}`
+                          : "Room Locked"
+                        : "Room is Open"}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPinModal(false)}
+                  aria-label="Close PIN modal"
+                  className="rounded-lg p-1 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveRoomPin(pinModalInput);
+                }}
+                className="space-y-3"
+              >
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  autoFocus
+                  maxLength={4}
+                  value={pinModalInput}
+                  onChange={(e) => {
+                    setPinModalInput(
+                      e.target.value.replace(/\D/g, "").slice(0, 4)
+                    );
+                    if (pinModalError) setPinModalError(null);
+                  }}
+                  placeholder="Enter new 4-digit PIN"
+                  className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 text-center font-mono text-base tracking-[0.4em] text-white placeholder:font-sans placeholder:text-xs placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
+                />
+
+                {pinModalError && (
+                  <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                    {pinModalError}
+                  </p>
+                )}
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={pinModalSaving || pinModalInput.length !== 4}
+                    className="flex-1 rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-semibold text-[#09090B] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {pinModalSaving
+                      ? "Saving..."
+                      : isLocked
+                      ? "Save PIN"
+                      : "Lock Room"}
+                  </button>
+                  {isLocked && (
+                    <button
+                      type="button"
+                      disabled={pinModalSaving}
+                      onClick={() => void handleSaveRoomPin(null)}
+                      className="rounded-xl border border-white/10 bg-[#1A1B21] px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      Remove PIN
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {pinToast &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="fixed bottom-5 left-1/2 z-[80] -translate-x-1/2 rounded-full border border-amber-500/35 bg-[#121317]/95 px-4 py-2 text-xs font-medium text-amber-200 shadow-2xl backdrop-blur-md">
+            {pinToast}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
@@ -2582,6 +2872,14 @@ function RoomPageInner() {
     }
     setTokenAttempt((n) => n + 1);
   };
+
+  const handlePinUpdated = useCallback(
+    (nextLocked: boolean, nextPin: string | null) => {
+      setIsLocked(nextLocked);
+      setRoomPin(nextPin);
+    },
+    []
+  );
 
   const handleIdleDisconnect = useCallback(() => {
     idleDisconnectingRef.current = true;
@@ -2848,11 +3146,13 @@ function RoomPageInner() {
       >
         <TheaterContent
           roomId={roomId}
+          userId={userId}
           profile={profile}
           onUpdateProfile={handleUpdateProfile}
           isHost={isHost}
           isLocked={isLocked}
           roomPin={roomPin}
+          onPinUpdated={handlePinUpdated}
           hasLiveKit={true}
           liveKitError={liveKitError}
           onDismissLiveKitError={() => setLiveKitError(null)}
@@ -2869,11 +3169,13 @@ function RoomPageInner() {
     <div data-lk-theme="default" className="h-[100dvh] w-full overflow-hidden">
       <TheaterContent
         roomId={roomId}
+        userId={userId}
         profile={profile}
         onUpdateProfile={handleUpdateProfile}
         isHost={isHost}
         isLocked={isLocked}
         roomPin={roomPin}
+        onPinUpdated={handlePinUpdated}
         hasLiveKit={false}
         liveKitError={
           liveKitError ??

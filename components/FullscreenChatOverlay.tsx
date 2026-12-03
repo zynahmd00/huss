@@ -9,6 +9,7 @@ const LIQUID_GLASS_SURFACE =
   "border border-white/25 bg-gradient-to-br from-zinc-900/75 via-black/70 to-zinc-950/65 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4),inset_0_-1px_1px_rgba(255,255,255,0.12),0_12px_36px_rgba(0,0,0,0.6)] backdrop-blur-2xl backdrop-saturate-150";
 
 interface MiniChatComposerProps {
+  isOpen: boolean;
   replyingTo: ReplyQuote | null;
   onCancelReply: () => void;
   onSend: (text: string) => void;
@@ -19,6 +20,7 @@ interface MiniChatComposerProps {
  * never reset Android IME composition or caret position.
  */
 const MiniChatComposer = memo(function MiniChatComposer({
+  isOpen,
   replyingTo,
   onCancelReply,
   onSend,
@@ -26,6 +28,18 @@ const MiniChatComposer = memo(function MiniChatComposer({
   const [inputKey, setInputKey] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const clearGuardUntilRef = useRef(0);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.matchMedia("(pointer: coarse)").matches
+    ) {
+      requestAnimationFrame(() => {
+        inputRef.current?.focus({ preventScroll: true });
+      });
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (replyingTo) {
@@ -133,23 +147,27 @@ const MiniChatComposer = memo(function MiniChatComposer({
 interface FullscreenChatOverlayProps {
   isFullscreen: boolean;
   isOpen: boolean;
+  showTogglePill?: boolean;
   unreadCount: number;
   username: string;
   avatar?: string;
   chat: UseRoomChatResult;
   onOpen: () => void;
   onClose: () => void;
+  onPointerHoverChange?: (hovering: boolean) => void;
 }
 
 export default function FullscreenChatOverlay({
   isFullscreen,
   isOpen,
+  showTogglePill = true,
   unreadCount,
   username,
   avatar = "preset:cinema-cat",
   chat,
   onOpen,
   onClose,
+  onPointerHoverChange,
 }: FullscreenChatOverlayProps) {
   const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
@@ -190,6 +208,7 @@ export default function FullscreenChatOverlay({
   };
 
   if (!isOpen) {
+    const isVisible = showTogglePill || unreadCount > 0;
     return (
       <button
         type="button"
@@ -197,11 +216,20 @@ export default function FullscreenChatOverlay({
           e.stopPropagation();
           onOpen();
         }}
+        onDoubleClick={stopAll}
+        onMouseDown={stopAll}
         onPointerDown={stopAll}
         onTouchStart={stopAll}
         onKeyDown={stopAll}
+        onKeyUp={stopAll}
+        onMouseEnter={() => onPointerHoverChange?.(true)}
+        onMouseLeave={() => onPointerHoverChange?.(false)}
         aria-label="Open fullscreen chat"
-        className={`absolute right-4 top-4 z-50 flex items-center gap-2 rounded-full px-3 py-2 text-xs font-semibold text-white/95 transition hover:scale-[1.03] active:scale-95 ${LIQUID_GLASS_SURFACE}`}
+        className={`absolute right-4 top-4 z-50 flex cursor-auto items-center gap-2 rounded-full px-3 py-2 text-xs font-semibold text-white/95 transition-all duration-300 hover:scale-[1.03] active:scale-95 ${
+          isVisible
+            ? "translate-y-0 opacity-100"
+            : "pointer-events-none -translate-y-1 opacity-0"
+        } ${LIQUID_GLASS_SURFACE}`}
       >
         <MessageCircle className="h-3.5 w-3.5 text-amber-400" />
         <span>Chat</span>
@@ -218,10 +246,15 @@ export default function FullscreenChatOverlay({
     <>
       <div
         onClick={stopAll}
+        onDoubleClick={stopAll}
+        onMouseDown={stopAll}
         onPointerDown={stopAll}
         onTouchStart={stopAll}
         onKeyDown={stopAll}
-        className={`absolute bottom-3 right-3 top-3 z-50 flex w-[285px] max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-3xl sm:w-[325px] ${LIQUID_GLASS_SURFACE}`}
+        onKeyUp={stopAll}
+        onMouseEnter={() => onPointerHoverChange?.(true)}
+        onMouseLeave={() => onPointerHoverChange?.(false)}
+        className={`absolute bottom-3 right-3 top-3 z-50 flex w-[285px] max-w-[calc(100%-24px)] cursor-auto flex-col overflow-hidden rounded-3xl sm:w-[325px] ${LIQUID_GLASS_SURFACE}`}
       >
         {/* Compact Glass Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/15 px-3.5 py-2.5">
@@ -344,6 +377,7 @@ export default function FullscreenChatOverlay({
 
         {/* Android-Safe Glass Reply Bar */}
         <MiniChatComposer
+          isOpen={isOpen}
           replyingTo={replyingTo}
           onCancelReply={handleCancelReply}
           onSend={handleSend}
@@ -357,10 +391,13 @@ export default function FullscreenChatOverlay({
             e.stopPropagation();
             setLightboxImage(null);
           }}
+          onDoubleClick={stopAll}
+          onMouseDown={stopAll}
           onPointerDown={stopAll}
           onTouchStart={stopAll}
           onKeyDown={stopAll}
-          className="absolute inset-0 z-[60] flex items-center justify-center bg-black/85 p-4 backdrop-blur-md"
+          onKeyUp={stopAll}
+          className="absolute inset-0 z-[60] flex cursor-auto items-center justify-center bg-black/85 p-4 backdrop-blur-md"
         >
           <button
             type="button"

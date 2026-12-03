@@ -379,3 +379,117 @@ export async function POST(req: NextRequest) {
     );
   }
 }
+
+export async function PATCH(req: NextRequest) {
+  const ip = getClientIp(req);
+  if (isRateLimited(ip)) {
+    return NextResponse.json(
+      {
+        error: "Too many requests. Please wait a minute and try again.",
+        code: "RATE_LIMITED",
+      },
+      { status: 429 }
+    );
+  }
+
+  let body: {
+    room?: unknown;
+    userId?: unknown;
+    pin?: unknown;
+  };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const roomName = String(body.room || "")
+    .trim()
+    .toUpperCase();
+  const normalizedUserId = String(body.userId || "").trim();
+  const rawPin =
+    body.pin === null || body.pin === undefined ? "" : String(body.pin).trim();
+
+  if (!roomName) {
+    return NextResponse.json(
+      { error: 'Missing "room" parameter' },
+      { status: 400 }
+    );
+  }
+
+  if (rawPin && !/^\d{4}$/.test(rawPin)) {
+    return NextResponse.json(
+      { error: "PIN must be exactly 4 digits.", code: "INVALID_PIN" },
+      { status: 400 }
+    );
+  }
+
+  const apiKey = process.env.LIVEKIT_API_KEY;
+  const apiSecret = process.env.LIVEKIT_API_SECRET;
+  const rawLivekitUrl =
+    process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL;
+
+  if (
+    !apiKey ||
+    !apiSecret ||
+    !rawLivekitUrl ||
+    apiKey === "your_livekit_api_key" ||
+    apiSecret === "your_livekit_api_secret"
+  ) {
+    return NextResponse.json(
+      { error: "LiveKit is not configured." },
+      { status: 500 }
+    );
+  }
+
+  try {
+    const livekitHost = toLiveKitHttpHost(rawLivekitUrl);
+    const roomService = new RoomServiceClient(livekitHost, apiKey, apiSecret);
+    const existingRooms = await roomService.listRooms([roomName]);
+
+    if (existingRooms.length === 0) {
+      return NextResponse.json({ error: "Room not found." }, { status: 404 });
+    }
+
+    const existingRoom = existingRooms[0];
+    const meta = parseRoomMetadata(existingRoom.metadata);
+    let rawMeta: Record<string, unknown> = {};
+    if (existingRoom.metadata) {
+      try {
+        rawMeta = JSON.parse(existingRoom.metadata) as Record<string, unknown>;
+      } catch {
+        rawMeta = {};
+      }
+    }
+
+    if (
+      !meta.hostUserId ||
+      !normalizedUserId ||
+      meta.hostUserId !== normalizedUserId
+    ) {
+      return NextResponse.json(
+        { error: "Only the host can change the room PIN." },
+        { status: 403 }
+      );
+    }
+
+    await roomService.updateRoomMetadata(
+      roomName,
+      JSON.stringify({
+        ...rawMeta,
+        pinHash: rawPin ? hashPin(rawPin, roomName, apiSecret) : "",
+      })
+    );
+
+    return NextResponse.json(
+      { ok: true, isLocked: Boolean(rawPin) },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    console.error("Failed to update room PIN:", err);
+    return NextResponse.json(
+      { error: "Failed to update room PIN." },
+      { status: 500 }
+    );
+  }
+}
