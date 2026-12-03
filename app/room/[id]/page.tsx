@@ -44,6 +44,7 @@ import {
   Copy,
   FileVideo,
   Film,
+  FlipHorizontal2,
   Lock,
   Maximize2,
   MessageSquare,
@@ -243,7 +244,9 @@ function ParticipantAvatarTile({
       (localParticipant?.identity &&
         participant.identity === localParticipant.identity)
   );
-  const mirrorSign = isSelf ? -1 : 1;
+  const [mirrorOverride, setMirrorOverride] = useState<boolean | null>(null);
+  const isMirrored = mirrorOverride !== null ? mirrorOverride : true;
+  const mirrorSign = isMirrored ? -1 : 1;
   const meta = parseParticipantMetadata(participant.metadata);
   const displayName =
     meta.displayName || participant.name || participant.identity || "Guest";
@@ -274,8 +277,8 @@ function ParticipantAvatarTile({
       video.style.setProperty("max-width", "none", "important");
       video.style.setProperty("max-height", "none", "important");
       video.style.setProperty("object-fit", "cover", "important");
-      video.style.setProperty("object-position", "center 22%", "important");
-      video.style.setProperty("transform-origin", "center 28%", "important");
+      video.style.setProperty("object-position", "center 48%", "important");
+      video.style.setProperty("transform-origin", "center 48%", "important");
       video.style.setProperty(
         "transform",
         `scaleX(${mirrorSign}) scale(${zoom})`,
@@ -461,13 +464,30 @@ function ParticipantAvatarTile({
         </div>
       )}
 
+      {hasLiveVideo && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setMirrorOverride((prev) => !(prev !== null ? prev : true));
+          }}
+          title={isMirrored ? "Un-mirror camera" : "Mirror camera"}
+          aria-label={isMirrored ? "Un-mirror camera" : "Mirror camera"}
+          className="absolute left-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/50 text-zinc-200 backdrop-blur-md transition hover:bg-black/75"
+        >
+          <FlipHorizontal2 className="h-3.5 w-3.5" />
+        </button>
+      )}
+
       {participant.isLocal && onEditOwnProfile && (
         <button
           type="button"
           onClick={onEditOwnProfile}
           title="Edit profile"
           aria-label="Edit your profile"
-          className="absolute left-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 text-zinc-200 opacity-80 backdrop-blur-md transition hover:border-[var(--huss-accent)]/50 hover:text-[var(--huss-accent-light)] sm:opacity-0 sm:group-hover:opacity-100"
+          className={`absolute top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 text-zinc-200 opacity-80 backdrop-blur-md transition hover:border-[var(--huss-accent)]/50 hover:text-[var(--huss-accent-light)] sm:opacity-0 sm:group-hover:opacity-100 ${
+            hasLiveVideo ? "left-11" : "left-2.5"
+          }`}
         >
           <Pencil className="h-3 w-3" />
         </button>

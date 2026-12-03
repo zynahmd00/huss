@@ -192,7 +192,9 @@ h3,
 
 /* Keep participant camera feeds full-bleed inside .huss-cam-tile */
 .huss-cam-tile .lk-participant-media-video,
-.huss-cam-tile video {
+.huss-cam-tile video,
+.huss-cam-tile video[data-lk-facing-mode="user"],
+.huss-cam-tile[data-lk-local-participant="true"] video {
   position: absolute !important;
   inset: 0 !important;
   width: 100% !important;
@@ -200,6 +202,6 @@ h3,
   max-width: none !important;
   max-height: none !important;
   object-fit: cover !important;
-  object-position: center 22% !important;
-  transform-origin: center 28% !important;
+  object-position: center 48% !important;
+  transform-origin: center 48% !important;
 }
