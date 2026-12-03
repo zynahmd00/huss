@@ -190,7 +190,16 @@ h3,
   transform: scale(1.2);
 }
 
-/* Keep participant camera feeds un-mirrored */
-video[data-lk-facing-mode="user"] {
-  transform: none !important;
+/* Keep participant camera feeds full-bleed inside .huss-cam-tile */
+.huss-cam-tile .lk-participant-media-video,
+.huss-cam-tile video {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: cover !important;
+  object-position: center 22% !important;
+  transform-origin: center 28% !important;
 }

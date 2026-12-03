@@ -25,6 +25,7 @@ import {
   useTracks,
 } from "@livekit/components-react";
 import {
+  AudioPresets,
   ConnectionState,
   MediaDeviceFailure,
   Participant,
@@ -232,6 +233,13 @@ function ParticipantAvatarTile({
   onEditOwnProfile?: () => void;
 }) {
   const isSpeaking = useIsSpeaking(participant);
+  const { localParticipant } = useLocalParticipant();
+  const isSelf = Boolean(
+    participant.isLocal ||
+      (localParticipant?.identity &&
+        participant.identity === localParticipant.identity)
+  );
+  const mirrorSign = isSelf ? -1 : 1;
   const meta = parseParticipantMetadata(participant.metadata);
   const displayName =
     meta.displayName || participant.name || participant.identity || "Guest";
@@ -240,17 +248,201 @@ function ParticipantAvatarTile({
     isTrackReference(cameraTrack) &&
     !cameraTrack.publication.isMuted;
   const isMicEnabled = participant.isMicrophoneEnabled;
+  const tileRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const tileEl = tileRef.current;
+    if (!tileEl || !hasLiveVideo) return;
+
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+
+    const sampleFractions = [0.15, 0.3, 0.5, 0.7, 0.85];
+    let currentZoom = 1;
+    let observedVideo: HTMLVideoElement | null = null;
+
+    const applyVideoStyles = (video: HTMLVideoElement, zoom: number) => {
+      video.style.setProperty("position", "absolute", "important");
+      video.style.setProperty("inset", "0", "important");
+      video.style.setProperty("width", "100%", "important");
+      video.style.setProperty("height", "100%", "important");
+      video.style.setProperty("max-width", "none", "important");
+      video.style.setProperty("max-height", "none", "important");
+      video.style.setProperty("object-fit", "cover", "important");
+      video.style.setProperty("object-position", "center 22%", "important");
+      video.style.setProperty("transform-origin", "center 28%", "important");
+      video.style.setProperty(
+        "transform",
+        `scaleX(${mirrorSign}) scale(${zoom})`,
+        "important"
+      );
+    };
+
+    const detectAndApplyZoom = () => {
+      const currentTile = tileRef.current;
+      if (!currentTile) return;
+      const video = currentTile.querySelector("video");
+      if (!video) return;
+
+      applyVideoStyles(video, currentZoom);
+
+      if (
+        video.readyState < 2 ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        return;
+      }
+
+      const cw = 96;
+      const ch = Math.max(
+        16,
+        Math.round((cw * video.videoHeight) / video.videoWidth)
+      );
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+
+      let data: Uint8ClampedArray;
+      try {
+        ctx.drawImage(video, 0, 0, cw, ch);
+        data = ctx.getImageData(0, 0, cw, ch).data;
+      } catch {
+        return;
+      }
+
+      const isStudioBlack = (x: number, y: number) => {
+        const idx = (y * cw + x) * 4;
+        return data[idx] <= 28 && data[idx + 1] <= 28 && data[idx + 2] <= 28;
+      };
+
+      const sampleRows = sampleFractions.map((f) =>
+        Math.min(ch - 1, Math.floor(ch * f))
+      );
+      const isBlackColumn = (x: number) =>
+        sampleRows.every((y) => isStudioBlack(x, y));
+
+      let leftBars = 0;
+      while (leftBars < cw && isBlackColumn(leftBars)) {
+        leftBars += 1;
+      }
+      let rightBars = 0;
+      while (
+        rightBars < cw - leftBars &&
+        isBlackColumn(cw - 1 - rightBars)
+      ) {
+        rightBars += 1;
+      }
+
+      const sampleCols = sampleFractions.map((f) =>
+        Math.min(cw - 1, Math.floor(cw * f))
+      );
+      const isBlackRow = (y: number) =>
+        sampleCols.every((x) => isStudioBlack(x, y));
+
+      let topBars = 0;
+      while (topBars < ch && isBlackRow(topBars)) {
+        topBars += 1;
+      }
+      let bottomBars = 0;
+      while (bottomBars < ch - topBars && isBlackRow(ch - 1 - bottomBars)) {
+        bottomBars += 1;
+      }
+
+      const boxAspect =
+        currentTile.clientWidth / Math.max(1, currentTile.clientHeight);
+      const videoAspect = video.videoWidth / video.videoHeight;
+
+      const contentWidthRatio = (cw - leftBars - rightBars) / cw;
+      let zoomX = 1;
+      if (
+        (leftBars > 0 || rightBars > 0) &&
+        Math.abs(leftBars - rightBars) <= 8 &&
+        contentWidthRatio >= 0.25
+      ) {
+        const renderedWidthRatio = Math.max(1, videoAspect / boxAspect);
+        const visibleContentWidthFraction =
+          contentWidthRatio * renderedWidthRatio;
+        if (visibleContentWidthFraction < 0.97) {
+          zoomX = Math.min(2.6, (1 / visibleContentWidthFraction) * 1.03);
+        }
+      }
+
+      const contentHeightRatio = (ch - topBars - bottomBars) / ch;
+      let zoomY = 1;
+      if (
+        (topBars > 0 || bottomBars > 0) &&
+        Math.abs(topBars - bottomBars) <= 8 &&
+        contentHeightRatio >= 0.25
+      ) {
+        const renderedHeightRatio = Math.max(1, boxAspect / videoAspect);
+        const visibleContentHeightFraction =
+          contentHeightRatio * renderedHeightRatio;
+        if (visibleContentHeightFraction < 0.97) {
+          zoomY = Math.min(2.6, (1 / visibleContentHeightFraction) * 1.03);
+        }
+      }
+
+      const zoom = Math.max(1, zoomX, zoomY);
+      currentZoom = zoom;
+      applyVideoStyles(video, zoom);
+    };
+
+    const bindVideoElement = () => {
+      const video = tileEl.querySelector("video");
+      if (video === observedVideo) return;
+      if (observedVideo) {
+        observedVideo.removeEventListener("loadedmetadata", detectAndApplyZoom);
+        observedVideo.removeEventListener("playing", detectAndApplyZoom);
+        observedVideo.removeEventListener("resize", detectAndApplyZoom);
+      }
+      observedVideo = video;
+      if (observedVideo) {
+        applyVideoStyles(observedVideo, currentZoom);
+        observedVideo.addEventListener("loadedmetadata", detectAndApplyZoom);
+        observedVideo.addEventListener("playing", detectAndApplyZoom);
+        observedVideo.addEventListener("resize", detectAndApplyZoom);
+        detectAndApplyZoom();
+      }
+    };
+
+    bindVideoElement();
+    detectAndApplyZoom();
+
+    const observer = new MutationObserver(() => {
+      bindVideoElement();
+      detectAndApplyZoom();
+    });
+    observer.observe(tileEl, { childList: true, subtree: true });
+
+    window.addEventListener("resize", detectAndApplyZoom);
+    const interval = window.setInterval(detectAndApplyZoom, 1000);
+
+    return () => {
+      observer.disconnect();
+      if (observedVideo) {
+        observedVideo.removeEventListener("loadedmetadata", detectAndApplyZoom);
+        observedVideo.removeEventListener("playing", detectAndApplyZoom);
+        observedVideo.removeEventListener("resize", detectAndApplyZoom);
+      }
+      window.removeEventListener("resize", detectAndApplyZoom);
+      window.clearInterval(interval);
+    };
+  }, [hasLiveVideo, cameraTrack, mirrorSign]);
 
   return (
     <div
-      className={`group relative aspect-[4/4.2] w-full overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/90 transition-all ${
+      ref={tileRef}
+      className={`huss-cam-tile group relative aspect-[4/4.2] w-full overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/90 transition-all ${
         isSpeaking ? "ring-2 ring-[var(--huss-accent)]" : ""
       }`}
     >
       {hasLiveVideo ? (
         <VideoTrack
           trackRef={cameraTrack}
-          className="h-full w-full object-cover [transform:none]"
+          className="h-full w-full object-cover"
         />
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-gradient-to-b from-zinc-800/35 via-zinc-900/80 to-zinc-950/90 pb-5">
@@ -458,7 +650,17 @@ function MediaControlBar({
     setMediaError(null);
     setPendingAction("mic");
     try {
-      await localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+      const nextEnabled = !isMicrophoneEnabled;
+      await localParticipant.setMicrophoneEnabled(
+        nextEnabled,
+        nextEnabled
+          ? {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            }
+          : undefined
+      );
     } catch (err) {
       setMediaError(formatMediaError(err, "Microphone"));
     } finally {
