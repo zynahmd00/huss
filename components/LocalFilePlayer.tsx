@@ -81,16 +81,31 @@ interface WebKitVideoElement extends HTMLVideoElement {
   webkitAudioDecodedByteCount?: number;
 }
 
-type StreamQuality = "480p" | "540p" | "720p";
+type StreamQuality = "540p" | "720p" | "1080p";
 
 const QUALITY_CONFIG: Record<
   StreamQuality,
   { maxW: number; maxH: number; maxBitrate: number }
 > = {
-  "480p": { maxW: 854, maxH: 480, maxBitrate: 800_000 },
   "540p": { maxW: 960, maxH: 540, maxBitrate: 1_100_000 },
   "720p": { maxW: 1280, maxH: 720, maxBitrate: 2_000_000 },
+  "1080p": { maxW: 1920, maxH: 1080, maxBitrate: 3_800_000 },
 };
+
+function computeAspectFittedSize(
+  srcW: number,
+  srcH: number,
+  quality: StreamQuality
+): { w: number; h: number } {
+  const { maxW, maxH } = QUALITY_CONFIG[quality];
+  const safeW = srcW || maxW;
+  const safeH = srcH || maxH;
+  const scale = Math.min(1, maxW / safeW, maxH / safeH);
+  return {
+    w: Math.max(2, Math.floor((safeW * scale) / 2) * 2),
+    h: Math.max(2, Math.floor((safeH * scale) / 2) * 2),
+  };
+}
 
 interface SharedAudioPipeline {
   ctx: AudioContext;
@@ -278,6 +293,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
     const publishedPubsRef = useRef<LocalTrackPublication[]>([]);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+    const targetSizeRef = useRef<{ w: number; h: number }>({ w: 960, h: 540 });
     const canvasVideoTrackRef = useRef<MediaStreamTrack | null>(null);
     const workerRef = useRef<Worker | null>(null);
     const workerUrlRef = useRef<string | null>(null);
@@ -309,6 +326,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       codec: string;
     } | null>(null);
     const [audioReadyBanner, setAudioReadyBanner] = useState(false);
+    const [mobile1080pHint, setMobile1080pHint] = useState<string | null>(null);
     const [mobileLargeFileHint, setMobileLargeFileHint] = useState<
       string | null
     >(null);
@@ -777,6 +795,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         canvasRef.current.height = 0;
         canvasRef.current = null;
       }
+      canvasCtxRef.current = null;
 
       setIsBroadcasting(false);
     }, [room, stopDrawLoop]);
@@ -805,16 +824,17 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         setCodecError(null);
 
         const activeQuality = qualityOverride ?? streamQuality;
-        const { maxW, maxH, maxBitrate } = QUALITY_CONFIG[activeQuality];
+        const { maxBitrate } = QUALITY_CONFIG[activeQuality];
 
         try {
           await stopBroadcast();
 
-          const srcW = videoEl.videoWidth || maxW;
-          const srcH = videoEl.videoHeight || maxH;
-          const scale = Math.min(1, maxW / srcW, maxH / srcH);
-          const targetW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
-          const targetH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
+          const { w: targetW, h: targetH } = computeAspectFittedSize(
+            videoEl.videoWidth,
+            videoEl.videoHeight,
+            activeQuality
+          );
+          targetSizeRef.current = { w: targetW, h: targetH };
 
           const canvas = document.createElement("canvas");
           canvas.width = targetW;
@@ -827,6 +847,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             throw new Error("2D canvas context unavailable");
           }
           canvasRef.current = canvas;
+          canvasCtxRef.current = ctx2d;
 
           const canvasStream = canvas.captureStream(24);
           const videoTrack = canvasStream.getVideoTracks()[0] as
@@ -841,6 +862,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
           const drawFrame = (force = false) => {
             if (videoEl.readyState < 2) return;
+            const { w, h } = targetSizeRef.current;
             const curCue = findActiveCueText(
               activeSubCuesRef.current,
               videoEl.currentTime
@@ -851,8 +873,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             const cueChanged = curCue !== lastDrawnCueRef.current;
 
             if (force || timeChanged || cueChanged) {
-              ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
-              drawCanvasSubtitles(ctx2d, curCue, targetW, targetH);
+              ctx2d.drawImage(videoEl, 0, 0, w, h);
+              drawCanvasSubtitles(ctx2d, curCue, w, h);
               lastDrawnTimeRef.current = videoEl.currentTime;
               lastDrawnCueRef.current = curCue;
               videoTrack.requestFrame?.();
@@ -2015,17 +2037,70 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                         type="button"
                         onClick={() => {
                           const order: StreamQuality[] = [
-                            "480p",
                             "540p",
                             "720p",
+                            "1080p",
                           ];
                           const next =
                             order[
                               (order.indexOf(streamQuality) + 1) % order.length
                             ];
                           setStreamQuality(next);
+
+                          if (
+                            next === "1080p" &&
+                            typeof window !== "undefined" &&
+                            window.matchMedia("(pointer: coarse)").matches
+                          ) {
+                            setMobile1080pHint(
+                              "1080p uses heavy CPU & upload — 540p/720p is smoother on phones"
+                            );
+                          } else {
+                            setMobile1080pHint(null);
+                          }
+
                           if (isBroadcasting) {
                             const nextCfg = QUALITY_CONFIG[next];
+                            const videoEl = videoRef.current;
+                            const canvas = canvasRef.current;
+                            const ctx2d = canvasCtxRef.current;
+                            if (videoEl && canvas) {
+                              const nextSize = computeAspectFittedSize(
+                                videoEl.videoWidth,
+                                videoEl.videoHeight,
+                                next
+                              );
+                              targetSizeRef.current = nextSize;
+                              canvas.width = nextSize.w;
+                              canvas.height = nextSize.h;
+                              if (ctx2d && videoEl.readyState >= 2) {
+                                ctx2d.drawImage(
+                                  videoEl,
+                                  0,
+                                  0,
+                                  nextSize.w,
+                                  nextSize.h
+                                );
+                                const curCue = findActiveCueText(
+                                  activeSubCuesRef.current,
+                                  videoEl.currentTime
+                                );
+                                drawCanvasSubtitles(
+                                  ctx2d,
+                                  curCue,
+                                  nextSize.w,
+                                  nextSize.h
+                                );
+                                (
+                                  canvasVideoTrackRef.current as
+                                    | (MediaStreamTrack & {
+                                        requestFrame?: () => void;
+                                      })
+                                    | null
+                                )?.requestFrame?.();
+                              }
+                            }
+
                             const videoPub = publishedPubsRef.current.find(
                               (p) => p.trackName === LOCAL_FILE_VIDEO_NAME
                             );
@@ -2034,11 +2109,18 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                                 | { sender?: RTCRtpSender }
                                 | undefined
                             )?.sender;
-                            if (sender && typeof sender.getParameters === "function") {
+                            if (
+                              sender &&
+                              typeof sender.getParameters === "function"
+                            ) {
                               try {
                                 const params = sender.getParameters();
-                                if (params.encodings && params.encodings.length > 0) {
-                                  params.encodings[0].maxBitrate = nextCfg.maxBitrate;
+                                if (
+                                  params.encodings &&
+                                  params.encodings.length > 0
+                                ) {
+                                  params.encodings[0].maxBitrate =
+                                    nextCfg.maxBitrate;
                                   params.encodings[0].maxFramerate = 24;
                                   void sender.setParameters(params).catch(() => {});
                                 }
@@ -2046,11 +2128,14 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                                 // Ignore sender parameter update errors
                               }
                             }
-                            void startBroadcast(next);
                           }
                         }}
-                        title={`Stream quality: ${streamQuality} (click to switch 480p / 540p / 720p)`}
-                        className="shrink-0 rounded-lg border border-white/10 bg-[#1A1B21] px-2 py-1 text-[10px] font-semibold text-zinc-300 transition hover:bg-zinc-800"
+                        title={`Stream quality: ${streamQuality} (click to switch 540p / 720p / 1080p)`}
+                        className={`shrink-0 rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
+                          streamQuality === "1080p"
+                            ? "border-amber-500/40 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25"
+                            : "border-white/10 bg-[#1A1B21] text-zinc-300 hover:bg-zinc-800"
+                        }`}
                       >
                         {streamQuality}
                       </button>
@@ -2218,6 +2303,20 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
             >
               <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {!isFullscreen && isHost && mobile1080pHint && (
+          <div className="flex items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-200">
+            <span>{mobile1080pHint}</span>
+            <button
+              type="button"
+              onClick={() => setMobile1080pHint(null)}
+              aria-label="Dismiss 1080p hint"
+              className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+            >
+              <X className="h-3 w-3" />
             </button>
           </div>
         )}
