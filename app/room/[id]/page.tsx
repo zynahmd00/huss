@@ -227,10 +227,14 @@ function ParticipantAvatarTile({
   participant,
   cameraTrack,
   onEditOwnProfile,
+  isLocallyMuted = false,
+  onToggleLocalMute,
 }: {
   participant: Participant;
   cameraTrack?: ReturnType<typeof useTracks>[number];
   onEditOwnProfile?: () => void;
+  isLocallyMuted?: boolean;
+  onToggleLocalMute?: (identity: string) => void;
 }) {
   const isSpeaking = useIsSpeaking(participant);
   const { localParticipant } = useLocalParticipant();
@@ -469,20 +473,47 @@ function ParticipantAvatarTile({
         </button>
       )}
 
-      <span
-        title={isMicEnabled ? (isSpeaking ? "Speaking" : "Mic on") : "Muted"}
-        className="absolute right-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 backdrop-blur-md"
-      >
-        {isMicEnabled ? (
-          <Mic
-            className={`h-3.5 w-3.5 ${
-              isSpeaking ? "text-[var(--huss-accent-light)]" : "text-zinc-200"
-            }`}
-          />
-        ) : (
-          <MicOff className="h-3.5 w-3.5 text-zinc-400" />
-        )}
-      </span>
+      {isSelf ? (
+        <span
+          title={isMicEnabled ? (isSpeaking ? "Speaking" : "Mic on") : "Muted"}
+          className="absolute right-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 backdrop-blur-md"
+        >
+          {isMicEnabled ? (
+            <Mic
+              className={`h-3.5 w-3.5 ${
+                isSpeaking ? "text-[var(--huss-accent-light)]" : "text-zinc-200"
+              }`}
+            />
+          ) : (
+            <MicOff className="h-3.5 w-3.5 text-zinc-400" />
+          )}
+        </span>
+      ) : (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleLocalMute?.(participant.identity);
+          }}
+          title={isLocallyMuted ? "Unmute voice for me" : "Mute voice for me"}
+          aria-label={
+            isLocallyMuted ? "Unmute voice for me" : "Mute voice for me"
+          }
+          className={`absolute right-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-md transition ${
+            isLocallyMuted
+              ? "border-rose-500/50 bg-rose-500/25 text-rose-300 hover:bg-rose-500/35"
+              : "border-white/15 bg-black/55 text-zinc-200 hover:bg-black/75"
+          }`}
+        >
+          {isLocallyMuted ? (
+            <VolumeX className="h-3.5 w-3.5" />
+          ) : isMicEnabled ? (
+            <Volume2 className="h-3.5 w-3.5" />
+          ) : (
+            <MicOff className="h-3.5 w-3.5 text-zinc-400" />
+          )}
+        </button>
+      )}
 
       <div className="absolute inset-x-2.5 bottom-2.5 z-10 flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-zinc-950/60 px-2.5 py-1.5 backdrop-blur-md">
         <span className="truncate text-xs font-medium text-white">
@@ -500,8 +531,12 @@ function ParticipantAvatarTile({
 
 function WebcamGrid({
   onEditOwnProfile,
+  locallyMutedIds,
+  onToggleLocalMute,
 }: {
   onEditOwnProfile: () => void;
+  locallyMutedIds: Record<string, boolean>;
+  onToggleLocalMute: (identity: string) => void;
 }) {
   const participants = useParticipants();
   const cameraTracks = useTracks(
@@ -521,11 +556,44 @@ function WebcamGrid({
             participant={p}
             cameraTrack={camTrack}
             onEditOwnProfile={p.isLocal ? onEditOwnProfile : undefined}
+            isLocallyMuted={Boolean(locallyMutedIds[p.identity])}
+            onToggleLocalMute={onToggleLocalMute}
           />
         );
       })}
     </div>
   );
+}
+
+function LocalVoiceMuteController({
+  locallyMutedIds,
+}: {
+  locallyMutedIds: Record<string, boolean>;
+}) {
+  const room = useRoomContext();
+  const micTracks = useTracks(
+    [{ source: Track.Source.Microphone, withPlaceholder: false }],
+    { onlySubscribed: true }
+  );
+
+  useEffect(() => {
+    for (const participant of room.remoteParticipants.values()) {
+      const isLocallyMuted = Boolean(locallyMutedIds[participant.identity]);
+      for (const pub of participant.audioTrackPublications.values()) {
+        // Only mute voice chat microphone tracks; keep movie/screen-share audio intact
+        if (pub.source !== Track.Source.Microphone) continue;
+        const track = pub.track;
+        if (track instanceof RemoteAudioTrack) {
+          track.setVolume(isLocallyMuted ? 0 : 1);
+          for (const el of track.attachedElements) {
+            el.muted = isLocallyMuted;
+          }
+        }
+      }
+    }
+  }, [room, micTracks, locallyMutedIds]);
+
+  return null;
 }
 
 function ScreenShareAudioController({
@@ -897,6 +965,16 @@ function TheaterContent({
   const maybeRoom = useMaybeRoomContext();
   const username = profile.displayName;
   const [livekitRoom, setLivekitRoom] = useState<Room | null>(null);
+  const [locallyMutedIds, setLocallyMutedIds] = useState<
+    Record<string, boolean>
+  >({});
+
+  const handleToggleLocalMute = useCallback((identity: string) => {
+    setLocallyMutedIds((prev) => ({
+      ...prev,
+      [identity]: !prev[identity],
+    }));
+  }, []);
 
   const [stageMode, setStageMode] = useState<StageMode>("link");
   const [hasActiveScreenShare, setHasActiveScreenShare] = useState(false);
@@ -1783,6 +1861,7 @@ function TheaterContent({
           <RoomAudioRenderer />
           <ScreenShareWatcher onScreenStateChange={handleScreenStateChange} />
           <ScreenShareAudioController volume={volume} muted={muted} />
+          <LocalVoiceMuteController locallyMutedIds={locallyMutedIds} />
         </>
       )}
 
@@ -2808,6 +2887,8 @@ function TheaterContent({
               {hasLiveKit ? (
                 <WebcamGrid
                   onEditOwnProfile={() => setShowProfileModal(true)}
+                  locallyMutedIds={locallyMutedIds}
+                  onToggleLocalMute={handleToggleLocalMute}
                 />
               ) : (
                 <div className="grid grid-cols-2 gap-2.5 p-3">
@@ -3478,10 +3559,20 @@ function RoomPageInner() {
         options={{
           adaptiveStream: true,
           dynacast: true,
+          audioCaptureDefaults: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            sampleRate: 48000,
+            channelCount: 1,
+          },
           videoCaptureDefaults: {
             resolution: VideoPresets.h720.resolution,
           },
           publishDefaults: {
+            audioPreset: AudioPresets.speech,
+            dtx: true,
+            red: true,
             screenShareEncoding: {
               maxBitrate: 3_500_000,
               maxFramerate: 60,
