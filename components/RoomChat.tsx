@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type {
   IncomingChatToast,
   ReplyQuote,
@@ -437,13 +438,16 @@ const RoomChat = memo(function RoomChat({
   } = chat;
 
   const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
-  const [activeReactionMsgId, setActiveReactionMsgId] = useState<string | null>(
-    null
-  );
+  const [activeReactionPicker, setActiveReactionPicker] = useState<{
+    msgId: string;
+    top: number;
+    left: number;
+  } | null>(null);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const chatListRef = useRef<HTMLDivElement | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const replyingToRef = useRef<ReplyQuote | null>(replyingTo);
 
@@ -456,18 +460,37 @@ const RoomChat = memo(function RoomChat({
   }, [messages.length]);
 
   useEffect(() => {
-    if (!activeReactionMsgId) return;
-    const handleOutsideClick = (e: MouseEvent) => {
+    if (!activeReactionPicker) return;
+
+    const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && !target.closest("[data-reaction-popover]")) {
-        setActiveReactionMsgId(null);
+        setActiveReactionPicker(null);
       }
     };
-    document.addEventListener("mousedown", handleOutsideClick);
-    return () => {
-      document.removeEventListener("mousedown", handleOutsideClick);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setActiveReactionPicker(null);
+      }
     };
-  }, [activeReactionMsgId]);
+
+    const handleScroll = () => {
+      setActiveReactionPicker(null);
+    };
+
+    document.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", handleScroll, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", handleScroll, { capture: true });
+    };
+  }, [activeReactionPicker]);
 
   const handleComposerSend = useCallback(
     ({ text, imageUrl }: { text: string; imageUrl?: string }) => {
@@ -487,7 +510,7 @@ const RoomChat = memo(function RoomChat({
 
   const handleToggleReaction = (messageId: string, emoji: string) => {
     toggleReaction(messageId, emoji);
-    setActiveReactionMsgId(null);
+    setActiveReactionPicker(null);
   };
 
   const handleScrollToMessage = (messageId: string) => {
@@ -581,7 +604,10 @@ const RoomChat = memo(function RoomChat({
       )}
 
       {/* Messages List */}
-      <div className="flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden px-3 py-2.5 sm:space-y-2">
+      <div
+        ref={chatListRef}
+        className="flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden px-3 py-2.5 sm:space-y-2"
+      >
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center text-center text-xs text-zinc-500">
             <p>No messages yet.</p>
@@ -708,44 +734,41 @@ const RoomChat = memo(function RoomChat({
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          setActiveReactionMsgId((prev) =>
-                            prev === msg.id ? null : msg.id
-                          )
-                        }
+                        onClick={(e) => {
+                          if (activeReactionPicker?.msgId === msg.id) {
+                            setActiveReactionPicker(null);
+                            return;
+                          }
+                          const pickerWidth = 188;
+                          const pickerHeight = 40;
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const listTop =
+                            chatListRef.current?.getBoundingClientRect().top ??
+                            0;
+                          const roomAbove = rect.top - listTop;
+                          const top =
+                            roomAbove < 52
+                              ? rect.bottom + 6
+                              : rect.top - pickerHeight - 6;
+                          const rawLeft =
+                            rect.left + rect.width / 2 - pickerWidth / 2;
+                          const maxLeft = Math.max(
+                            12,
+                            window.innerWidth - pickerWidth - 12
+                          );
+                          const left = Math.min(maxLeft, Math.max(12, rawLeft));
+                          setActiveReactionPicker({
+                            msgId: msg.id,
+                            top,
+                            left,
+                          });
+                        }}
                         title="Add reaction"
                         aria-label="Add reaction"
                         className="rounded-lg p-1 text-zinc-400 transition hover:bg-[#1A1B21] hover:text-zinc-100"
                       >
                         <SmilePlus className="h-3.5 w-3.5" />
                       </button>
-
-                      {/* Floating Quick Reaction Bar */}
-                      {activeReactionMsgId === msg.id && (
-                        <div className="absolute bottom-full right-0 z-30 mb-1 flex items-center gap-1 rounded-full border border-white/10 bg-[#1A1B21] px-2 py-1 shadow-xl">
-                          {QUICK_REACTIONS.map((emoji) => {
-                            const isActive = Boolean(
-                              msg.reactions?.[emoji]?.includes(username)
-                            );
-                            return (
-                              <button
-                                key={emoji}
-                                type="button"
-                                onClick={() =>
-                                  handleToggleReaction(msg.id, emoji)
-                                }
-                                className={`flex h-6 w-6 items-center justify-center rounded-full text-sm transition hover:scale-125 ${
-                                  isActive
-                                    ? "bg-amber-500/25 ring-1 ring-amber-500/60"
-                                    : "hover:bg-white/10"
-                                }`}
-                              >
-                                {emoji}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
                     </div>
                   </div>
 
@@ -822,6 +845,47 @@ const RoomChat = memo(function RoomChat({
         onCancelReply={handleCancelReply}
         onSend={handleComposerSend}
       />
+
+      {/* Viewport-Clamped Quick Reaction Portal */}
+      {activeReactionPicker &&
+        typeof document !== "undefined" &&
+        (() => {
+          const targetMsg = messages.find(
+            (m) => m.id === activeReactionPicker.msgId
+          );
+          if (!targetMsg) return null;
+          return createPortal(
+            <div
+              data-reaction-popover
+              style={{
+                top: activeReactionPicker.top,
+                left: activeReactionPicker.left,
+              }}
+              className="fixed z-[70] flex items-center gap-1 rounded-full border border-white/15 bg-zinc-900/95 px-2 py-1.5 shadow-xl backdrop-blur-md"
+            >
+              {QUICK_REACTIONS.map((emoji) => {
+                const isActive = Boolean(
+                  targetMsg.reactions?.[emoji]?.includes(username)
+                );
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => handleToggleReaction(targetMsg.id, emoji)}
+                    className={`flex h-6 w-6 items-center justify-center rounded-full text-sm transition hover:scale-125 ${
+                      isActive
+                        ? "bg-amber-500/25 ring-1 ring-amber-500/60"
+                        : "hover:bg-white/10"
+                    }`}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+            </div>,
+            document.body
+          );
+        })()}
 
       {/* Dark Glass Image Lightbox Modal */}
       {lightboxImage && (
