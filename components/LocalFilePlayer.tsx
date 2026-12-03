@@ -325,6 +325,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [activeCueText, setActiveCueText] = useState("");
 
     const selectedFileRef = useRef<File | null>(null);
+    const mediaJobGenRef = useRef(0);
     const isTranscodingRef = useRef(false);
     const audioFixedRef = useRef(false);
     const isAltAudioActiveRef = useRef(false);
@@ -1157,6 +1158,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         return;
       }
 
+      const gen = mediaJobGenRef.current;
       isTranscodingRef.current = true;
       setIsTranscoding(true);
       setAudioFixProgress(0);
@@ -1166,11 +1168,20 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       try {
         const { repairAudioTrack } = await import("@/lib/mediaTracks");
         const blobUrl = await repairAudioTrack(file, targetIndex, (pct) => {
+          if (gen !== mediaJobGenRef.current) return;
           setAudioFixProgress(pct);
         });
 
+        if (gen !== mediaJobGenRef.current || selectedFileRef.current !== file) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+
         audioCacheRef.current.set(cacheKey, blobUrl);
         await activateAltAudioUrl(blobUrl);
+        if (gen !== mediaJobGenRef.current || selectedFileRef.current !== file) {
+          return;
+        }
         audioFixedRef.current = true;
         setUnsupportedCodecPrompt(null);
         setAudioReadyBanner(true);
@@ -1179,6 +1190,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           setAudioReadyBanner(false);
         }, 3500);
       } catch (err) {
+        if (gen !== mediaJobGenRef.current || selectedFileRef.current !== file) {
+          return;
+        }
         console.warn("FFmpeg audio repair failed:", err);
         audioFixedRef.current = true;
         setCodecError(
@@ -1187,9 +1201,11 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             : "Could not repair audio in-browser. Try Screen Share with VLC."
         );
       } finally {
-        isTranscodingRef.current = false;
-        setIsTranscoding(false);
-        setAudioFixProgress(0);
+        if (gen === mediaJobGenRef.current) {
+          isTranscodingRef.current = false;
+          setIsTranscoding(false);
+          setAudioFixProgress(0);
+        }
       }
     }, [activateAltAudioUrl]);
 
@@ -1228,6 +1244,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       }
 
       if (!blobUrl) {
+        const gen = mediaJobGenRef.current;
         setIsExtractingAudio(true);
         setCodecError(null);
         try {
@@ -1237,14 +1254,23 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             track.audioIndex,
             track.codec
           );
+          if (
+            gen !== mediaJobGenRef.current ||
+            selectedFileRef.current !== file
+          ) {
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
           audioCacheRef.current.set(cacheKey, blobUrl);
         } catch (err) {
-          setIsExtractingAudio(false);
-          setCodecError(
-            err instanceof Error
-              ? `Audio switch failed: ${err.message}`
-              : "Could not extract audio track."
-          );
+          if (gen === mediaJobGenRef.current) {
+            setIsExtractingAudio(false);
+            setCodecError(
+              err instanceof Error
+                ? `Audio switch failed: ${err.message}`
+                : "Could not extract audio track."
+            );
+          }
           return;
         }
         setIsExtractingAudio(false);
@@ -1342,11 +1368,26 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       setObjectUrl(url);
 
       // Non-blocking background track probe via WORKERFS
+      mediaJobGenRef.current += 1;
+      const probeGen = mediaJobGenRef.current;
+      isTranscodingRef.current = false;
+      setIsTranscoding(false);
+      setAudioFixProgress(0);
+      setIsExtractingAudio(false);
+      setIsExtractingSub(false);
       setIsProbingTracks(true);
       void import("@/lib/mediaTracks")
-        .then((m) => m.probeMediaTracks(file))
+        .then(async (m) => {
+          m.cancelAndResetMediaTracks();
+          return m.probeMediaTracks(file);
+        })
         .then((res) => {
-          if (selectedFileRef.current !== file) return;
+          if (
+            probeGen !== mediaJobGenRef.current ||
+            selectedFileRef.current !== file
+          ) {
+            return;
+          }
           setAudioTracks(res.audioTracks);
           setSubtitleTracks(res.subtitleTracks);
 
@@ -1369,7 +1410,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           // Ignore probe errors if file format lacks probeable headers
         })
         .finally(() => {
-          if (selectedFileRef.current === file) {
+          if (
+            probeGen === mediaJobGenRef.current &&
+            selectedFileRef.current === file
+          ) {
             setIsProbingTracks(false);
           }
         });
@@ -1385,20 +1429,39 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     };
 
     const handleClearFile = () => {
+      mediaJobGenRef.current += 1;
       void stopBroadcast();
+      void import("@/lib/mediaTracks")
+        .then((m) => m.cancelAndResetMediaTracks())
+        .catch(() => {});
       cleanupCachedMedia();
       selectedFileRef.current = null;
       audioFixedRef.current = false;
       isAltAudioActiveRef.current = false;
+      isTranscodingRef.current = false;
+      activeAudioIndexRef.current = 0;
       pendingRestoreRef.current = null;
       if (audioReadyTimerRef.current) {
         clearTimeout(audioReadyTimerRef.current);
+      }
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      if (subFileInputRef.current) {
+        subFileInputRef.current.value = "";
       }
       if (objectUrl) {
         URL.revokeObjectURL(objectUrl);
       }
       setObjectUrl(null);
       setFileName(null);
+      setIsTranscoding(false);
+      setAudioFixProgress(0);
+      setIsExtractingAudio(false);
+      setIsExtractingSub(false);
+      setIsProbingTracks(false);
+      setShowAudioMenu(false);
+      setShowSubMenu(false);
       setCodecError(null);
       setUnsupportedCodecPrompt(null);
       setAudioReadyBanner(false);
@@ -2018,7 +2081,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             </div>
           )}
 
-          {isTranscoding && (
+          {Boolean(fileName && objectUrl) && isTranscoding && (
             <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-500/35 bg-[#121317]/90 px-3.5 py-1.5 text-xs font-medium text-amber-200 shadow-xl backdrop-blur-md">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
               <span>Fixing audio compatibility... {audioFixProgress}%</span>

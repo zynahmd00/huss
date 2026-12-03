@@ -50,6 +50,7 @@ interface FFmpegFSInstance {
   exec: (args: string[]) => Promise<number>;
   readFile: (path: string) => Promise<Uint8Array | string>;
   deleteFile: (path: string) => Promise<void>;
+  terminate: () => void;
 }
 
 interface FFmpegWASMGlobal {
@@ -79,6 +80,24 @@ let singletonFFmpeg: FFmpegFSInstance | null = null;
 let loadPromise: Promise<FFmpegFSInstance> | null = null;
 let mountedFileKey: string | null = null;
 let opQueue: Promise<unknown> = Promise.resolve();
+let jobGeneration = 0;
+
+export function cancelAndResetMediaTracks(): void {
+  jobGeneration += 1;
+  const instance = singletonFFmpeg;
+  singletonFFmpeg = null;
+  loadPromise = null;
+  mountedFileKey = null;
+  opQueue = Promise.resolve();
+
+  if (instance) {
+    try {
+      instance.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+  }
+}
 
 function enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
   const next = opQueue.then(fn, fn);
@@ -251,10 +270,18 @@ function parseFFmpegLogs(lines: string[]): ProbedMediaTracks {
 }
 
 export async function probeMediaTracks(file: File): Promise<ProbedMediaTracks> {
+  const currentGen = jobGeneration;
   return enqueueOp(async () => {
+    if (currentGen !== jobGeneration) {
+      throw new Error("Media probe cancelled");
+    }
     const { ffmpeg, inputPath } = await ensureMounted(file);
+    if (currentGen !== jobGeneration) {
+      throw new Error("Media probe cancelled");
+    }
     const logs: string[] = [];
     const onLog = ({ message }: { type: string; message: string }) => {
+      if (currentGen !== jobGeneration) return;
       logs.push(message);
     };
 
@@ -264,9 +291,16 @@ export async function probeMediaTracks(file: File): Promise<ProbedMediaTracks> {
     } catch {
       // Expected non-zero exit when no output file is provided
     } finally {
-      ffmpeg.off("log", onLog);
+      try {
+        ffmpeg.off("log", onLog);
+      } catch {
+        // Ignore if terminated
+      }
     }
 
+    if (currentGen !== jobGeneration) {
+      throw new Error("Media probe cancelled");
+    }
     return parseFFmpegLogs(logs);
   });
 }
@@ -277,8 +311,15 @@ export async function extractAudioTrack(
   codec: string,
   onProgress?: (pct: number) => void
 ): Promise<string> {
+  const currentGen = jobGeneration;
   return enqueueOp(async () => {
+    if (currentGen !== jobGeneration) {
+      throw new Error("Audio extraction cancelled");
+    }
     const { ffmpeg, inputPath } = await ensureMounted(file);
+    if (currentGen !== jobGeneration) {
+      throw new Error("Audio extraction cancelled");
+    }
     const normalizedCodec = codec.toLowerCase();
     const isNative = CHROME_NATIVE_AUDIO_CODECS.has(normalizedCodec);
 
@@ -300,11 +341,17 @@ export async function extractAudioTrack(
         : "audio/mp4";
 
     const tryReadBlobUrl = async (outName: string, mime: string) => {
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio extraction cancelled");
+      }
       const data = await ffmpeg.readFile(outName);
       try {
         await ffmpeg.deleteFile(outName);
       } catch {
         // Ignore cleanup error
+      }
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio extraction cancelled");
       }
       const bytes =
         data instanceof Uint8Array
@@ -317,6 +364,7 @@ export async function extractAudioTrack(
     };
 
     const handleProgress = ({ progress }: { progress: number }) => {
+      if (currentGen !== jobGeneration) return;
       if (!onProgress || !Number.isFinite(progress)) return;
       const pct = Math.min(100, Math.max(0, Math.round(progress * 100)));
       onProgress(pct);
@@ -342,10 +390,14 @@ export async function extractAudioTrack(
             "-y",
             copyOut,
           ]);
+          if (currentGen !== jobGeneration) {
+            throw new Error("Audio extraction cancelled");
+          }
           if (code === 0) {
             return await tryReadBlobUrl(copyOut, copyMime);
           }
-        } catch {
+        } catch (err) {
+          if (currentGen !== jobGeneration) throw err;
           // Fall through to AAC transcode
         }
         try {
@@ -355,6 +407,9 @@ export async function extractAudioTrack(
         }
       }
 
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio extraction cancelled");
+      }
       const aacOut = `track_${audioIndex}.m4a`;
       const code = await ffmpeg.exec([
         "-i",
@@ -372,13 +427,20 @@ export async function extractAudioTrack(
         "-y",
         aacOut,
       ]);
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio extraction cancelled");
+      }
       if (code !== 0) {
         throw new Error(`FFmpeg audio extraction failed with code ${code}`);
       }
       return await tryReadBlobUrl(aacOut, "audio/mp4");
     } finally {
       if (onProgress) {
-        ffmpeg.off("progress", handleProgress);
+        try {
+          ffmpeg.off("progress", handleProgress);
+        } catch {
+          // Ignore if terminated
+        }
       }
     }
   });
@@ -389,11 +451,19 @@ export async function repairAudioTrack(
   audioIndex: number,
   onProgress?: (pct: number) => void
 ): Promise<string> {
+  const currentGen = jobGeneration;
   return enqueueOp(async () => {
+    if (currentGen !== jobGeneration) {
+      throw new Error("Audio repair cancelled");
+    }
     const { ffmpeg, inputPath } = await ensureMounted(file);
+    if (currentGen !== jobGeneration) {
+      throw new Error("Audio repair cancelled");
+    }
     const outName = "repaired-audio.m4a";
 
     const handleProgress = ({ progress }: { progress: number }) => {
+      if (currentGen !== jobGeneration) return;
       if (!onProgress || !Number.isFinite(progress)) return;
       const pct = Math.min(100, Math.max(0, Math.round(progress * 100)));
       onProgress(pct);
@@ -420,11 +490,17 @@ export async function repairAudioTrack(
         "-y",
         outName,
       ]);
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio repair cancelled");
+      }
       if (code !== 0) {
         throw new Error(`FFmpeg audio repair failed with code ${code}`);
       }
 
       const data = await ffmpeg.readFile(outName);
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio repair cancelled");
+      }
       const bytes =
         data instanceof Uint8Array
           ? new Uint8Array(data)
@@ -436,7 +512,11 @@ export async function repairAudioTrack(
       return URL.createObjectURL(new Blob([bytes], { type: "audio/mp4" }));
     } finally {
       if (onProgress) {
-        ffmpeg.off("progress", handleProgress);
+        try {
+          ffmpeg.off("progress", handleProgress);
+        } catch {
+          // Ignore if terminated
+        }
       }
       try {
         await ffmpeg.deleteFile(outName);
