@@ -201,13 +201,32 @@ export default function LobbyPage() {
   };
 
   return (
-    <main className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[#09090B] px-4 py-12 text-zinc-100">
-      {/* Warm Marquee Amber radial spotlight glow */}
+    <main className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[var(--huss-bg)] px-4 py-12 text-zinc-100">
+      {/* Compact Top-Right Profile & Preferences Pill */}
+      <button
+        type="button"
+        onClick={() => setShowProfileModal(true)}
+        title="Profile, Pinned Rooms & Themes"
+        aria-label="Open Profile & Preferences"
+        className="absolute right-4 top-4 z-20 flex items-center gap-2 rounded-full border border-white/[0.1] bg-[#121317]/90 py-1.5 pl-1.5 pr-3 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-md transition hover:border-amber-500/40 hover:bg-[#1A1B21]"
+      >
+        <UserAvatar
+          name={profile.displayName || "Guest"}
+          avatar={profile.avatar}
+          size="sm"
+          className="!h-6 !w-6 !text-[9px] ring-1 ring-amber-500/70"
+        />
+        <span className="max-w-[90px] truncate">
+          {profile.displayName.trim() || "Profile"}
+        </span>
+      </button>
+
+      {/* Theme radial spotlight glow */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 overflow-hidden"
       >
-        <div className="absolute left-1/2 top-[8%] h-[460px] w-[720px] -translate-x-1/2 rounded-full bg-[radial-gradient(ellipse_at_center,rgba(245,158,11,0.14)_0%,rgba(9,9,11,0)_70%)] blur-2xl" />
+        <div className="absolute left-1/2 top-[8%] h-[460px] w-[720px] -translate-x-1/2 rounded-full bg-[radial-gradient(ellipse_at_center,var(--huss-glow)_0%,transparent_70%)] blur-2xl" />
       </div>
 
       <div className="relative z-10 w-full max-w-md">

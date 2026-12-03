@@ -85,6 +85,10 @@ import {
   saveStoredProfile,
   type UserProfile,
 } from "@/lib/avatars";
+import {
+  PREFERENCES_UPDATED_EVENT,
+  isRoomPinned,
+} from "@/lib/preferences";
 
 type StageMode = "link" | "screen" | "file";
 type MobileTab = "chat" | "participants";
@@ -742,7 +746,17 @@ function TheaterContent({
   const [pinModalError, setPinModalError] = useState<string | null>(null);
   const [pinModalSaving, setPinModalSaving] = useState(false);
   const [pinToast, setPinToast] = useState<string | null>(null);
+  const [isCurrentRoomPinned, setIsCurrentRoomPinned] = useState(false);
   const [isPointerOverUi, setIsPointerOverUi] = useState(false);
+
+  useEffect(() => {
+    const syncPinned = () => setIsCurrentRoomPinned(isRoomPinned(roomId));
+    queueMicrotask(syncPinned);
+    window.addEventListener(PREFERENCES_UPDATED_EVENT, syncPinned);
+    return () => {
+      window.removeEventListener(PREFERENCES_UPDATED_EVENT, syncPinned);
+    };
+  }, [roomId]);
   const [fullscreenToast, setFullscreenToast] =
     useState<IncomingChatToast | null>(null);
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
@@ -1716,16 +1730,24 @@ function TheaterContent({
           <button
             type="button"
             onClick={() => setShowProfileModal(true)}
-            title="Edit profile & avatar"
+            title="Edit profile, pinned rooms & theme"
             aria-label="Edit profile"
             className="flex items-center gap-1.5 rounded-lg bg-[#1D1E24] px-2 py-1 text-xs font-medium text-zinc-200 transition hover:bg-[#25262E]"
           >
-            <UserAvatar
-              name={username}
-              avatar={profile.avatar}
-              size="sm"
-              className="!h-5 !w-5 !text-[9px] ring-1 ring-amber-500/70"
-            />
+            <div className="relative">
+              <UserAvatar
+                name={username}
+                avatar={profile.avatar}
+                size="sm"
+                className="!h-5 !w-5 !text-[9px] ring-1 ring-amber-500/70"
+              />
+              {isCurrentRoomPinned && (
+                <span
+                  title="Room pinned"
+                  className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border border-[#141417] bg-amber-400"
+                />
+              )}
+            </div>
             <span className="max-w-[80px] truncate">{username}</span>
           </button>
 
@@ -1940,9 +1962,9 @@ function TheaterContent({
           <button
             type="button"
             onClick={() => setShowProfileModal(true)}
-            title="Edit profile & avatar"
+            title="Edit profile, pinned rooms & theme"
             aria-label="Edit profile"
-            className="justify-self-end rounded-full p-0.5 transition hover:ring-2 hover:ring-amber-500/60"
+            className="relative justify-self-end rounded-full p-0.5 transition hover:ring-2 hover:ring-amber-500/60"
           >
             <UserAvatar
               name={username}
@@ -1950,6 +1972,12 @@ function TheaterContent({
               size="sm"
               className="!h-8 !w-8 ring-2 ring-amber-500/60"
             />
+            {isCurrentRoomPinned && (
+              <span
+                title="Room pinned"
+                className="absolute right-0.5 top-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#0E0E11] bg-amber-400"
+              />
+            )}
           </button>
         </div>
       </header>
@@ -2658,6 +2686,7 @@ function TheaterContent({
       {showProfileModal && (
         <ProfileModal
           initialProfile={profile}
+          currentRoomCode={roomId}
           onClose={() => setShowProfileModal(false)}
           onSave={handleProfileSave}
         />
