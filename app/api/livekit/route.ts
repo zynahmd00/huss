@@ -58,6 +58,76 @@ function parseRoomPinHash(metadata: string | undefined): string | null {
   }
 }
 
+export async function GET(req: NextRequest) {
+  const ip = getClientIp(req);
+  if (isRateLimited(ip)) {
+    return NextResponse.json(
+      {
+        error: "Too many requests. Please wait a minute and try again.",
+        code: "RATE_LIMITED",
+      },
+      { status: 429 }
+    );
+  }
+
+  const roomName = (req.nextUrl.searchParams.get("room") ?? "")
+    .trim()
+    .toUpperCase();
+  if (!roomName) {
+    return NextResponse.json(
+      { error: 'Missing "room" query parameter' },
+      { status: 400 }
+    );
+  }
+
+  const apiKey = process.env.LIVEKIT_API_KEY;
+  const apiSecret = process.env.LIVEKIT_API_SECRET;
+  const rawLivekitUrl =
+    process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL;
+
+  if (
+    !apiKey ||
+    !apiSecret ||
+    !rawLivekitUrl ||
+    apiKey === "your_livekit_api_key" ||
+    apiSecret === "your_livekit_api_secret"
+  ) {
+    return NextResponse.json(
+      { exists: false, isLocked: false, isFull: false },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  try {
+    const livekitHost = toLiveKitHttpHost(rawLivekitUrl);
+    const roomService = new RoomServiceClient(livekitHost, apiKey, apiSecret);
+    const existingRooms = await roomService.listRooms([roomName]);
+
+    if (existingRooms.length === 0) {
+      return NextResponse.json(
+        { exists: false, isLocked: false, isFull: false },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const room = existingRooms[0];
+    return NextResponse.json(
+      {
+        exists: true,
+        isLocked: Boolean(parseRoomPinHash(room.metadata)),
+        isFull: room.numParticipants >= MAX_ROOM_PARTICIPANTS,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    console.error("Failed to check LiveKit room status:", err);
+    return NextResponse.json(
+      { error: "Failed to check room status" },
+      { status: 500 }
+    );
+  }
+}
+
 export async function POST(req: NextRequest) {
   const ip = getClientIp(req);
   if (isRateLimited(ip)) {
@@ -82,7 +152,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  const roomName = typeof body.room === "string" ? body.room.trim() : "";
+  const roomName = String(body.room || "")
+    .trim()
+    .toUpperCase();
   const username =
     typeof body.username === "string" ? body.username.trim() : "";
   const rawAvatar =

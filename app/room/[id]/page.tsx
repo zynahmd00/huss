@@ -2229,7 +2229,9 @@ function RoomPageInner() {
   const searchParams = useSearchParams();
   const router = useRouter();
 
-  const roomId = (params?.id ?? "").toUpperCase();
+  const roomId = decodeURIComponent(String(params?.id || ""))
+    .trim()
+    .toUpperCase();
   const isHost = searchParams.get("host") === "1";
 
   const [mounted, setMounted] = useState(false);

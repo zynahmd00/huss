@@ -32,11 +32,11 @@ function generateRoomId(length = 6): string {
 
 function extractRoomCode(raw: string): string {
   const trimmed = raw.trim();
-  const match = trimmed.match(/\/room\/([A-Za-z0-9_-]+)/);
+  const match = trimmed.match(/\/room\/([A-Za-z0-9]+)/);
   if (match?.[1]) {
     return match[1].toUpperCase();
   }
-  return trimmed.toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+  return trimmed.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
 export default function LobbyPage() {
@@ -49,6 +49,10 @@ export default function LobbyPage() {
   const [roomCode, setRoomCode] = useState("");
   const [showPinInput, setShowPinInput] = useState(false);
   const [roomPin, setRoomPin] = useState("");
+  const [joinLockedForCode, setJoinLockedForCode] = useState<string | null>(
+    null
+  );
+  const [joinPin, setJoinPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isNavigating, setIsNavigating] = useState(false);
 
@@ -88,7 +92,7 @@ export default function LobbyPage() {
     router.push(`/room/${newRoomId}?host=1`);
   };
 
-  const handleJoinRoom = (e: React.FormEvent) => {
+  const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedName = profile.displayName.trim();
     const code = extractRoomCode(roomCode);
@@ -103,8 +107,95 @@ export default function LobbyPage() {
     }
 
     setError(null);
-    setIsNavigating(true);
+    setRoomCode(code);
     saveStoredProfile({ ...profile, displayName: trimmedName });
+
+    let savedPin: string | null = null;
+    try {
+      const storedPin = sessionStorage.getItem(`huss_pin_${code}`);
+      if (storedPin && /^\d{4}$/.test(storedPin)) {
+        savedPin = storedPin;
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+
+    if (joinLockedForCode === code) {
+      const cleanedPin = joinPin.trim();
+      if (!/^\d{4}$/.test(cleanedPin)) {
+        setError("Enter the 4-digit room PIN.");
+        return;
+      }
+      setIsNavigating(true);
+      try {
+        const res = await fetch("/api/livekit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            room: code,
+            username: trimmedName,
+            avatar: profile.avatar,
+            pin: cleanedPin,
+          }),
+        });
+        const data = (await res.json()) as {
+          token?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.token) {
+          setError(data.error ?? "Incorrect 4-digit PIN.");
+          setIsNavigating(false);
+          return;
+        }
+        try {
+          sessionStorage.setItem(`huss_pin_${code}`, cleanedPin);
+        } catch {
+          // Ignore sessionStorage errors
+        }
+        router.push(`/room/${code}`);
+      } catch {
+        setError("Could not verify room PIN. Please try again.");
+        setIsNavigating(false);
+      }
+      return;
+    }
+
+    setIsNavigating(true);
+    try {
+      const res = await fetch(
+        `/api/livekit?room=${encodeURIComponent(code)}`
+      );
+      const data = (await res.json()) as {
+        exists?: boolean;
+        isLocked?: boolean;
+        isFull?: boolean;
+        error?: string;
+      };
+
+      if (res.status === 429) {
+        setError(
+          data.error ?? "Too many requests. Please wait a minute and try again."
+        );
+        setIsNavigating(false);
+        return;
+      }
+
+      if (res.ok && data.isFull) {
+        setError("This room is full (max 5 people).");
+        setIsNavigating(false);
+        return;
+      }
+
+      if (res.ok && data.isLocked && !savedPin) {
+        setJoinLockedForCode(code);
+        setJoinPin("");
+        setIsNavigating(false);
+        return;
+      }
+    } catch {
+      // If status check fails, fall through to room page where server still enforces PIN/cap
+    }
+
     router.push(`/room/${code}`);
   };
 
@@ -261,25 +352,62 @@ export default function LobbyPage() {
           </div>
 
           {/* Join Existing Room */}
-          <form onSubmit={handleJoinRoom} className="flex gap-2">
-            <input
-              type="text"
-              value={roomCode}
-              onChange={(e) => {
-                setRoomCode(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="Room code (e.g. 77UHCM)"
-              className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 font-mono text-sm uppercase tracking-wider text-white placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-white/25 focus:ring-2 focus:ring-white/10"
-            />
-            <button
-              type="submit"
-              disabled={isNavigating}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-white px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-zinc-200 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Join
-              <ArrowRight className="h-4 w-4" />
-            </button>
+          <form onSubmit={(e) => void handleJoinRoom(e)} className="space-y-2.5">
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={roomCode}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const normalized = raw.includes("/room/")
+                    ? extractRoomCode(raw)
+                    : raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+                  setRoomCode(normalized);
+                  if (joinLockedForCode && normalized !== joinLockedForCode) {
+                    setJoinLockedForCode(null);
+                    setJoinPin("");
+                  }
+                  if (error) setError(null);
+                }}
+                placeholder="Room code (e.g. 77UHCM)"
+                className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 font-mono text-sm uppercase tracking-wider text-white placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-white/25 focus:ring-2 focus:ring-white/10"
+              />
+              <button
+                type="submit"
+                disabled={isNavigating}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-white px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-zinc-200 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {joinLockedForCode === extractRoomCode(roomCode)
+                  ? "Unlock"
+                  : "Join"}
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
+
+            {joinLockedForCode &&
+              joinLockedForCode === extractRoomCode(roomCode) && (
+                <div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="text-[11px] font-medium text-amber-200">
+                    This room is locked — enter the 4-digit PIN
+                  </span>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    autoFocus
+                    maxLength={4}
+                    value={joinPin}
+                    onChange={(e) => {
+                      setJoinPin(
+                        e.target.value.replace(/\D/g, "").slice(0, 4)
+                      );
+                      if (error) setError(null);
+                    }}
+                    placeholder="••••"
+                    className="ml-auto w-24 rounded-lg border border-white/15 bg-[#121317] px-2.5 py-1 text-center font-mono text-sm tracking-[0.3em] text-white placeholder-zinc-500 outline-none focus:border-amber-500/60"
+                  />
+                </div>
+              )}
           </form>
         </div>
 
