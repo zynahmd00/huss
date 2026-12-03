@@ -25,8 +25,20 @@ export interface SubtitleCue {
 }
 
 interface FFmpegFSInstance {
-  on: (event: "log", cb: (data: { type: string; message: string }) => void) => void;
-  off: (event: "log", cb: (data: { type: string; message: string }) => void) => void;
+  on: {
+    (event: "log", cb: (data: { type: string; message: string }) => void): void;
+    (
+      event: "progress",
+      cb: (data: { progress: number; time: number }) => void
+    ): void;
+  };
+  off: {
+    (event: "log", cb: (data: { type: string; message: string }) => void): void;
+    (
+      event: "progress",
+      cb: (data: { progress: number; time: number }) => void
+    ): void;
+  };
   load: (config: { coreURL: string; wasmURL: string }) => Promise<void>;
   createDir: (path: string) => Promise<void>;
   mount: (
@@ -262,7 +274,8 @@ export async function probeMediaTracks(file: File): Promise<ProbedMediaTracks> {
 export async function extractAudioTrack(
   file: File,
   audioIndex: number,
-  codec: string
+  codec: string,
+  onProgress?: (pct: number) => void
 ): Promise<string> {
   return enqueueOp(async () => {
     const { ffmpeg, inputPath } = await ensureMounted(file);
@@ -303,55 +316,134 @@ export async function extractAudioTrack(
       return URL.createObjectURL(new Blob([bytes], { type: mime }));
     };
 
-    if (isNative) {
-      const copyOut = `track_${audioIndex}.${copyExt}`;
-      try {
-        const code = await ffmpeg.exec([
-          "-i",
-          inputPath,
-          "-vn",
-          "-sn",
-          "-map",
-          `0:a:${audioIndex}`,
-          "-c:a",
-          "copy",
-          "-y",
-          copyOut,
-        ]);
-        if (code === 0) {
-          return await tryReadBlobUrl(copyOut, copyMime);
-        }
-      } catch {
-        // Fall through to AAC transcode
-      }
-      try {
-        await ffmpeg.deleteFile(copyOut);
-      } catch {
-        // Ignore
-      }
+    const handleProgress = ({ progress }: { progress: number }) => {
+      if (!onProgress || !Number.isFinite(progress)) return;
+      const pct = Math.min(100, Math.max(0, Math.round(progress * 100)));
+      onProgress(pct);
+    };
+
+    if (onProgress) {
+      ffmpeg.on("progress", handleProgress);
     }
 
-    const aacOut = `track_${audioIndex}.m4a`;
-    const code = await ffmpeg.exec([
-      "-i",
-      inputPath,
-      "-vn",
-      "-sn",
-      "-map",
-      `0:a:${audioIndex}`,
-      "-ac",
-      "2",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "192k",
-      "-y",
-      aacOut,
-    ]);
-    if (code !== 0) {
-      throw new Error(`FFmpeg audio extraction failed with code ${code}`);
+    try {
+      if (isNative) {
+        const copyOut = `track_${audioIndex}.${copyExt}`;
+        try {
+          const code = await ffmpeg.exec([
+            "-i",
+            inputPath,
+            "-vn",
+            "-sn",
+            "-map",
+            `0:a:${audioIndex}`,
+            "-c:a",
+            "copy",
+            "-y",
+            copyOut,
+          ]);
+          if (code === 0) {
+            return await tryReadBlobUrl(copyOut, copyMime);
+          }
+        } catch {
+          // Fall through to AAC transcode
+        }
+        try {
+          await ffmpeg.deleteFile(copyOut);
+        } catch {
+          // Ignore
+        }
+      }
+
+      const aacOut = `track_${audioIndex}.m4a`;
+      const code = await ffmpeg.exec([
+        "-i",
+        inputPath,
+        "-vn",
+        "-sn",
+        "-map",
+        `0:a:${audioIndex}`,
+        "-ac",
+        "2",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-y",
+        aacOut,
+      ]);
+      if (code !== 0) {
+        throw new Error(`FFmpeg audio extraction failed with code ${code}`);
+      }
+      return await tryReadBlobUrl(aacOut, "audio/mp4");
+    } finally {
+      if (onProgress) {
+        ffmpeg.off("progress", handleProgress);
+      }
     }
-    return await tryReadBlobUrl(aacOut, "audio/mp4");
+  });
+}
+
+export async function repairAudioTrack(
+  file: File,
+  audioIndex: number,
+  onProgress?: (pct: number) => void
+): Promise<string> {
+  return enqueueOp(async () => {
+    const { ffmpeg, inputPath } = await ensureMounted(file);
+    const outName = "repaired-audio.m4a";
+
+    const handleProgress = ({ progress }: { progress: number }) => {
+      if (!onProgress || !Number.isFinite(progress)) return;
+      const pct = Math.min(100, Math.max(0, Math.round(progress * 100)));
+      onProgress(pct);
+    };
+
+    if (onProgress) {
+      ffmpeg.on("progress", handleProgress);
+    }
+
+    try {
+      const code = await ffmpeg.exec([
+        "-i",
+        inputPath,
+        "-vn",
+        "-sn",
+        "-map",
+        `0:a:${audioIndex}`,
+        "-ac",
+        "2",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-y",
+        outName,
+      ]);
+      if (code !== 0) {
+        throw new Error(`FFmpeg audio repair failed with code ${code}`);
+      }
+
+      const data = await ffmpeg.readFile(outName);
+      const bytes =
+        data instanceof Uint8Array
+          ? new Uint8Array(data)
+          : new TextEncoder().encode(String(data));
+      if (bytes.byteLength === 0) {
+        throw new Error("Repaired audio was empty");
+      }
+      onProgress?.(100);
+      return URL.createObjectURL(new Blob([bytes], { type: "audio/mp4" }));
+    } finally {
+      if (onProgress) {
+        ffmpeg.off("progress", handleProgress);
+      }
+      try {
+        await ffmpeg.deleteFile(outName);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
   });
 }
 
