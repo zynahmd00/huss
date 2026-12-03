@@ -11,11 +11,13 @@ export interface SubtitleTrackInfo {
   codec: string;
   title?: string;
   isTextSubtitle: boolean;
+  mkvTrackNumber?: number;
 }
 
 export interface ProbedMediaTracks {
   audioTracks: AudioTrackInfo[];
   subtitleTracks: SubtitleTrackInfo[];
+  timestampScale?: number;
 }
 
 export interface SubtitleCue {
@@ -271,6 +273,25 @@ function parseFFmpegLogs(lines: string[]): ProbedMediaTracks {
 
 export async function probeMediaTracks(file: File): Promise<ProbedMediaTracks> {
   const currentGen = jobGeneration;
+
+  // Fast pure-JS Matroska probe for .mkv / .webm (< 50ms, no FFmpeg boot)
+  try {
+    const { probeMkvTracks } = await import("@/lib/mkvParser");
+    const mkvResult = await probeMkvTracks(file);
+    if (currentGen !== jobGeneration) {
+      throw new Error("Media probe cancelled");
+    }
+    if (
+      mkvResult &&
+      (mkvResult.audioTracks.length > 0 || mkvResult.subtitleTracks.length > 0)
+    ) {
+      return mkvResult;
+    }
+  } catch (err) {
+    if (currentGen !== jobGeneration) throw err;
+    // Fall back to FFmpeg probe
+  }
+
   return enqueueOp(async () => {
     if (currentGen !== jobGeneration) {
       throw new Error("Media probe cancelled");
@@ -287,7 +308,14 @@ export async function probeMediaTracks(file: File): Promise<ProbedMediaTracks> {
 
     ffmpeg.on("log", onLog);
     try {
-      await ffmpeg.exec(["-i", inputPath]);
+      await ffmpeg.exec([
+        "-analyzeduration",
+        "2000000",
+        "-probesize",
+        "2000000",
+        "-i",
+        inputPath,
+      ]);
     } catch {
       // Expected non-zero exit when no output file is provided
     } finally {
@@ -420,6 +448,8 @@ export async function extractAudioTrack(
         "all",
         "-discard:s",
         "all",
+        "-request_channels",
+        "2",
         "-i",
         inputPath,
         "-vn",
@@ -491,6 +521,8 @@ export async function repairAudioTrack(
         "all",
         "-discard:s",
         "all",
+        "-request_channels",
+        "2",
         "-i",
         inputPath,
         "-vn",
@@ -612,6 +644,30 @@ export function parseSubtitles(rawText: string): SubtitleCue[] {
   }
 
   return cues.sort((a, b) => a.start - b.start);
+}
+
+export async function extractSubtitleTrack(
+  file: File,
+  subTrack: SubtitleTrackInfo,
+  timestampScale = 1_000_000
+): Promise<SubtitleCue[]> {
+  if (subTrack.mkvTrackNumber && subTrack.isTextSubtitle) {
+    try {
+      const { extractMkvSubtitles } = await import("@/lib/mkvParser");
+      const cues = await extractMkvSubtitles(
+        file,
+        subTrack.mkvTrackNumber,
+        subTrack.codec,
+        timestampScale
+      );
+      if (cues.length > 0) {
+        return cues;
+      }
+    } catch {
+      // Fall back to FFmpeg subtitle extraction
+    }
+  }
+  return extractEmbeddedSubtitle(file, subTrack.subIndex);
 }
 
 export async function extractEmbeddedSubtitle(

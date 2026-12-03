@@ -358,6 +358,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const audioCacheRef = useRef<Map<string, string>>(new Map());
     const subCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
     const activeSubCuesRef = useRef<SubtitleCue[]>([]);
+    const timestampScaleRef = useRef<number>(1_000_000);
     const toolbarPopoverRef = useRef<HTMLDivElement | null>(null);
     const audioBtnRef = useRef<HTMLButtonElement | null>(null);
     const subBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1349,8 +1350,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         setIsExtractingSub(true);
         setCodecError(null);
         try {
-          const { extractEmbeddedSubtitle } = await import("@/lib/mediaTracks");
-          cues = await extractEmbeddedSubtitle(file, track.subIndex);
+          const { extractSubtitleTrack } = await import("@/lib/mediaTracks");
+          cues = await extractSubtitleTrack(
+            file,
+            track,
+            timestampScaleRef.current
+          );
           subCacheRef.current.set(key, cues);
         } catch (err) {
           setIsExtractingSub(false);
@@ -1425,6 +1430,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       mediaJobGenRef.current += 1;
       const probeGen = mediaJobGenRef.current;
       isTranscodingRef.current = false;
+      timestampScaleRef.current = 1_000_000;
       setIsTranscoding(false);
       setAudioFixProgress(0);
       setIsExtractingAudio(false);
@@ -1442,6 +1448,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           ) {
             return;
           }
+          timestampScaleRef.current = res.timestampScale ?? 1_000_000;
           setAudioTracks(res.audioTracks);
           setSubtitleTracks(res.subtitleTracks);
 
@@ -2000,7 +2007,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                     title="Fix silent/unsupported audio (AC-3 / E-AC-3 / DTS)"
                     aria-label="Fix Audio"
                     className={`inline-flex items-center gap-1 rounded-xl border p-1.5 text-[11px] transition disabled:opacity-70 lg:px-2.5 lg:py-1.5 ${
-                      unsupportedCodecPrompt || isTranscoding
+                      (unsupportedCodecPrompt &&
+                        !(
+                          typeof window !== "undefined" &&
+                          window.matchMedia("(pointer: coarse)").matches
+                        )) ||
+                      isTranscoding
                         ? "border-amber-400 bg-amber-500 font-semibold text-zinc-950 shadow-[0_0_16px_-4px_rgba(245,158,11,0.6)] hover:bg-amber-400"
                         : "border-white/10 bg-[#1A1B21] font-medium text-zinc-300 hover:bg-zinc-800"
                     }`}
@@ -2014,7 +2026,11 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                       <>
                         <Volume2
                           className={`h-3.5 w-3.5 lg:h-3 lg:w-3 ${
-                            unsupportedCodecPrompt
+                            unsupportedCodecPrompt &&
+                            !(
+                              typeof window !== "undefined" &&
+                              window.matchMedia("(pointer: coarse)").matches
+                            )
                               ? "text-zinc-950"
                               : "text-amber-400"
                           }`}
@@ -2125,64 +2141,61 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                           <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                           <span>
                             {isMobileDevice
-                              ? `Dolby / DTS audio detected (${unsupportedCodecPrompt!.codec.toUpperCase()}) — mobile conversion takes ~3–5 mins (or ~20s on PC)`
-                              : `Dolby / DTS audio detected (${unsupportedCodecPrompt!.codec.toUpperCase()}) — tap Fix Audio (~15–30s) to enable sound`}
+                              ? `Dolby / DTS audio (${unsupportedCodecPrompt!.codec.toUpperCase()}) isn't supported in mobile browsers — host from a PC or use an AAC video for instant sound.`
+                              : `Dolby / DTS audio detected (${unsupportedCodecPrompt!.codec.toUpperCase()}) — tap Fix Audio (~15–20s) to enable sound`}
                           </span>
                         </>
                       )}
                     </div>
                     <div className="flex items-center gap-1.5">
-                      {isTranscoding ? (
-                        <button
-                          type="button"
-                          onClick={handleCancelAudioFix}
-                          className="rounded-lg border border-white/15 bg-zinc-900/80 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800"
-                        >
-                          Cancel
-                        </button>
-                      ) : (
-                        !audioReadyBanner &&
-                        unsupportedCodecPrompt && (
-                          <>
-                            {nativeAltTrack ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleSelectAudioTrack(nativeAltTrack)
-                                  }
-                                  className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
-                                >
-                                  Switch to Track{" "}
-                                  {nativeAltTrack.audioIndex + 1}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void repairAudioWithFFmpeg()}
-                                  className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25"
-                                >
-                                  Convert
-                                </button>
-                              </>
-                            ) : (
+                      {!audioReadyBanner && unsupportedCodecPrompt && (
+                        <>
+                          {nativeAltTrack ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSelectAudioTrack(nativeAltTrack)
+                                }
+                                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                              >
+                                Switch to Track{" "}
+                                {nativeAltTrack.audioIndex + 1}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => void repairAudioWithFFmpeg()}
-                                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                                className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25"
                               >
-                                Fix Audio
+                                Convert
                               </button>
-                            )}
+                            </>
+                          ) : isMobileDevice ? (
                             <button
                               type="button"
-                              onClick={() => setUnsupportedCodecPrompt(null)}
-                              aria-label="Dismiss audio prompt"
-                              className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+                              onClick={() => void repairAudioWithFFmpeg()}
+                              className="text-[11px] font-medium text-amber-300 underline decoration-amber-400/50 underline-offset-2 transition hover:text-amber-200"
                             >
-                              <X className="h-3.5 w-3.5" />
+                              Convert anyway (slow)
                             </button>
-                          </>
-                        )
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void repairAudioWithFFmpeg()}
+                              className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                            >
+                              Fix Audio
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setUnsupportedCodecPrompt(null)}
+                            aria-label="Dismiss audio prompt"
+                            className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
