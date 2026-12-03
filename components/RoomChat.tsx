@@ -533,18 +533,14 @@ const RoomChat = memo(function RoomChat({
   // Compute message index lookup & latest own message ID for Seen receipts
   const messageIndexById = new Map<string, number>();
   let latestOwnMessageId: string | null = null;
-  const normalizedSelfName = username.trim().toLowerCase();
   for (let i = 0; i < messages.length; i++) {
     messageIndexById.set(messages[i].id, i);
-    if (
-      messages[i].senderId === clientId ||
-      messages[i].sender.trim().toLowerCase() === normalizedSelfName
-    ) {
+    if (messages[i].senderId === clientId) {
       latestOwnMessageId = messages[i].id;
     }
   }
 
-  const otherReaders = normalizeSeenBy(seenBy, clientId, username).filter((r) =>
+  const otherReaders = normalizeSeenBy(seenBy, clientId).filter((r) =>
     messageIndexById.has(r.lastSeenMessageId)
   );
 
@@ -559,8 +555,7 @@ const RoomChat = memo(function RoomChat({
               (messageIndexById.get(r.lastSeenMessageId) ?? -1) >=
               ownLatestIndex
           ),
-          clientId,
-          username
+          clientId
         )
       : [];
 
@@ -635,9 +630,7 @@ const RoomChat = memo(function RoomChat({
                 msg.timestamp - prevMsg.timestamp < GROUP_WINDOW_MS
             );
 
-            const isSelf =
-              msg.senderId === clientId ||
-              msg.sender.trim().toLowerCase() === normalizedSelfName;
+            const isSelf = msg.senderId === clientId;
             const senderDisplay = isSelf ? username : msg.sender;
             const senderAvatar = isSelf
               ? avatar ?? msg.senderAvatar
@@ -647,8 +640,7 @@ const RoomChat = memo(function RoomChat({
 
             const readersHere = normalizeSeenBy(
               otherReaders.filter((r) => r.lastSeenMessageId === msg.id),
-              msg.senderId,
-              msg.sender
+              msg.senderId
             );
             const showOwnSeenText =
               isSelf &&

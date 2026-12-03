@@ -126,38 +126,30 @@ function mergeChatMessages(
 
 export function normalizeSeenBy(
   seenInput: SeenReceipt[] | Record<string, SeenReceipt> | undefined,
-  msgSenderId?: string,
-  msgSenderName?: string
+  msgSenderId?: string
 ): SeenReceipt[] {
   if (!seenInput) return [];
   const entries = Array.isArray(seenInput)
     ? seenInput
     : Object.values(seenInput);
 
-  const normalizedSenderName = msgSenderName?.trim().toLowerCase() ?? "";
   const byId = new Map<string, SeenReceipt>();
-  const byName = new Map<string, SeenReceipt>();
 
   for (const raw of entries) {
     if (!raw?.id || !raw.lastSeenMessageId) continue;
-    const normName = (raw.name || "Guest").trim().toLowerCase();
-
     if (msgSenderId && raw.id === msgSenderId) continue;
-    if (normalizedSenderName && normName === normalizedSenderName) continue;
 
-    const existing = byId.get(raw.id) ?? byName.get(normName);
+    const existing = byId.get(raw.id);
     if (!existing) {
-      const clean: SeenReceipt = {
+      byId.set(raw.id, {
         ...raw,
         name: raw.name?.trim() || "Guest",
-      };
-      byId.set(clean.id, clean);
-      byName.set(normName, clean);
+      });
     } else {
       const isNewer = (raw.seenAt ?? 0) >= (existing.seenAt ?? 0);
-      const merged: SeenReceipt = {
+      byId.set(raw.id, {
         ...(isNewer ? raw : existing),
-        id: isNewer ? raw.id : existing.id,
+        id: raw.id,
         name: (isNewer ? raw.name : existing.name)?.trim() || "Guest",
         avatar:
           (isNewer ? raw.avatar : existing.avatar) ||
@@ -167,14 +159,11 @@ export function normalizeSeenBy(
           ? raw.lastSeenMessageId
           : existing.lastSeenMessageId,
         seenAt: Math.max(raw.seenAt ?? 0, existing.seenAt ?? 0),
-      };
-      byId.delete(existing.id);
-      byId.set(merged.id, merged);
-      byName.set(normName, merged);
+      });
     }
   }
 
-  return Array.from(new Set(byId.values()));
+  return Array.from(byId.values());
 }
 
 function seenListToRecord(list: SeenReceipt[]): Record<string, SeenReceipt> {
@@ -362,16 +351,12 @@ export function useRoomChat({
     });
   }, [roomId]);
 
-  // Broadcast debounced chat-seen receipt when visible (only for other participants' messages)
+  // Broadcast debounced chat-seen receipt when visible (strictly by senderId !== clientId)
   useEffect(() => {
     const findLatestOtherMessage = () => {
-      const normalizedSelf = username.trim().toLowerCase();
       for (let i = messagesRef.current.length - 1; i >= 0; i--) {
         const m = messagesRef.current[i];
-        if (
-          m.senderId !== clientId &&
-          m.sender.trim().toLowerCase() !== normalizedSelf
-        ) {
+        if (m.senderId && m.senderId !== clientId) {
           return m;
         }
       }
