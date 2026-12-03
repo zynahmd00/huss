@@ -88,7 +88,7 @@ const QUALITY_CONFIG: Record<
   { maxW: number; maxH: number; maxBitrate: number }
 > = {
   "480p": { maxW: 854, maxH: 480, maxBitrate: 800_000 },
-  "540p": { maxW: 960, maxH: 540, maxBitrate: 1_200_000 },
+  "540p": { maxW: 960, maxH: 540, maxBitrate: 1_100_000 },
   "720p": { maxW: 1280, maxH: 720, maxBitrate: 2_000_000 },
 };
 
@@ -281,6 +281,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const canvasVideoTrackRef = useRef<MediaStreamTrack | null>(null);
     const workerRef = useRef<Worker | null>(null);
     const workerUrlRef = useRef<string | null>(null);
+    const rvfcIdRef = useRef<number | null>(null);
+    const fallbackTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const lastDrawnTimeRef = useRef<number>(-1);
     const lastDrawnCueRef = useRef<string>("");
     const isPublishingRef = useRef(false);
@@ -296,6 +298,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [isDragging, setIsDragging] = useState(false);
     const [playing, setPlaying] = useState(false);
     const [isBroadcasting, setIsBroadcasting] = useState(false);
+    const [isHostTabHiddenWarning, setIsHostTabHiddenWarning] = useState(false);
     const [isPipActive, setIsPipActive] = useState(false);
     const [streamQuality, setStreamQuality] = useState<StreamQuality>("540p");
     const [autoplayBlocked, setAutoplayBlocked] = useState(false);
@@ -575,7 +578,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       return () => clearInterval(interval);
     }, [isReceivingStream, playing]);
 
-    // Guest return-to-tab auto-resume
+    // Guest return-to-tab auto-resume & 2s playback watchdog
     useEffect(() => {
       if (!isReceivingStream) return;
 
@@ -590,11 +593,43 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         }
       };
 
+      const watchdog = setInterval(() => {
+        const videoEl = guestVideoRef.current;
+        if (
+          videoEl &&
+          !document.hidden &&
+          videoEl.srcObject &&
+          videoEl.paused
+        ) {
+          videoEl.play().catch(() => {});
+        }
+      }, 2000);
+
       document.addEventListener("visibilitychange", handleVisibility);
       return () => {
         document.removeEventListener("visibilitychange", handleVisibility);
+        clearInterval(watchdog);
       };
     }, [isReceivingStream, room]);
+
+    // Host background-tab warning while streaming a local file
+    useEffect(() => {
+      if (!isBroadcasting) {
+        queueMicrotask(() => setIsHostTabHiddenWarning(false));
+        return;
+      }
+
+      const handleHostVisibility = () => {
+        if (document.hidden) {
+          setIsHostTabHiddenWarning(true);
+        }
+      };
+
+      document.addEventListener("visibilitychange", handleHostVisibility);
+      return () => {
+        document.removeEventListener("visibilitychange", handleHostVisibility);
+      };
+    }, [isBroadcasting]);
 
     // Track Picture-in-Picture state on host <video>
     useEffect(() => {
@@ -665,6 +700,18 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     }, []);
 
     const stopDrawLoop = useCallback(() => {
+      if (rvfcIdRef.current !== null && videoRef.current?.cancelVideoFrameCallback) {
+        try {
+          videoRef.current.cancelVideoFrameCallback(rvfcIdRef.current);
+        } catch {
+          // Ignore cancelVideoFrameCallback errors
+        }
+        rvfcIdRef.current = null;
+      }
+      if (fallbackTimerRef.current) {
+        clearInterval(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
       if (workerRef.current) {
         try {
           workerRef.current.postMessage("stop");
@@ -781,16 +828,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           }
           canvasRef.current = canvas;
 
-          let canvasStream = canvas.captureStream(0);
-          let videoTrack = canvasStream.getVideoTracks()[0] as
+          const canvasStream = canvas.captureStream(24);
+          const videoTrack = canvasStream.getVideoTracks()[0] as
             | (MediaStreamTrack & { requestFrame?: () => void })
             | undefined;
-
-          if (!videoTrack || typeof videoTrack.requestFrame !== "function") {
-            videoTrack?.stop();
-            canvasStream = canvas.captureStream(30);
-            videoTrack = canvasStream.getVideoTracks()[0];
-          }
 
           if (!videoTrack) {
             throw new Error("Failed to capture video track from canvas");
@@ -798,39 +839,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           videoTrack.contentHint = "motion";
           canvasVideoTrackRef.current = videoTrack;
 
-          if (videoEl.readyState >= 2) {
-            ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
-            const initialCue = findActiveCueText(
-              activeSubCuesRef.current,
-              videoEl.currentTime
-            );
-            drawCanvasSubtitles(ctx2d, initialCue, targetW, targetH);
-            lastDrawnTimeRef.current = videoEl.currentTime;
-            lastDrawnCueRef.current = initialCue;
-            videoTrack.requestFrame?.();
-          }
-
-          const workerCode = `
-            let timer = null;
-            self.onmessage = (e) => {
-              if (e.data === "start") {
-                if (timer) clearInterval(timer);
-                timer = setInterval(() => self.postMessage("tick"), 1000 / 30);
-              } else if (e.data === "stop") {
-                if (timer) { clearInterval(timer); timer = null; }
-              }
-            };
-          `;
-          const workerBlob = new Blob([workerCode], {
-            type: "application/javascript",
-          });
-          const workerUrl = URL.createObjectURL(workerBlob);
-          const worker = new Worker(workerUrl);
-          workerRef.current = worker;
-          workerUrlRef.current = workerUrl;
-
-          const activeTrack = videoTrack;
-          worker.onmessage = () => {
+          const drawFrame = (force = false) => {
             if (videoEl.readyState < 2) return;
             const curCue = findActiveCueText(
               activeSubCuesRef.current,
@@ -841,15 +850,39 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               videoEl.currentTime !== lastDrawnTimeRef.current;
             const cueChanged = curCue !== lastDrawnCueRef.current;
 
-            if (timeChanged || cueChanged) {
+            if (force || timeChanged || cueChanged) {
               ctx2d.drawImage(videoEl, 0, 0, targetW, targetH);
               drawCanvasSubtitles(ctx2d, curCue, targetW, targetH);
               lastDrawnTimeRef.current = videoEl.currentTime;
               lastDrawnCueRef.current = curCue;
-              activeTrack.requestFrame?.();
+              videoTrack.requestFrame?.();
             }
           };
-          worker.postMessage("start");
+
+          drawFrame(true);
+
+          if (typeof videoEl.requestVideoFrameCallback === "function") {
+            const onVideoFrame = () => {
+              drawFrame(true);
+              if (videoRef.current === videoEl && canvasRef.current === canvas) {
+                rvfcIdRef.current =
+                  videoEl.requestVideoFrameCallback?.(onVideoFrame) ?? null;
+              }
+            };
+            rvfcIdRef.current = videoEl.requestVideoFrameCallback(onVideoFrame);
+
+            // Lightweight 250ms cue-check while paused so subtitle changes still render
+            fallbackTimerRef.current = setInterval(() => {
+              if (videoEl.paused) {
+                drawFrame(false);
+              }
+            }, 250);
+          } else {
+            // 42ms (~24fps) fallback timer when requestVideoFrameCallback is unavailable
+            fallbackTimerRef.current = setInterval(() => {
+              drawFrame(false);
+            }, 42);
+          }
 
           // Shared Web Audio mixBus (supports instant mid-stream language switching)
           const pipeline = await ensureSharedAudioPipeline();
@@ -866,7 +899,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
               degradationPreference: "maintain-framerate",
               videoEncoding: {
                 maxBitrate,
-                maxFramerate: 30,
+                maxFramerate: 24,
               },
             }
           );
@@ -1992,6 +2025,27 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                             ];
                           setStreamQuality(next);
                           if (isBroadcasting) {
+                            const nextCfg = QUALITY_CONFIG[next];
+                            const videoPub = publishedPubsRef.current.find(
+                              (p) => p.trackName === LOCAL_FILE_VIDEO_NAME
+                            );
+                            const sender = (
+                              videoPub?.track as
+                                | { sender?: RTCRtpSender }
+                                | undefined
+                            )?.sender;
+                            if (sender && typeof sender.getParameters === "function") {
+                              try {
+                                const params = sender.getParameters();
+                                if (params.encodings && params.encodings.length > 0) {
+                                  params.encodings[0].maxBitrate = nextCfg.maxBitrate;
+                                  params.encodings[0].maxFramerate = 24;
+                                  void sender.setParameters(params).catch(() => {});
+                                }
+                              } catch {
+                                // Ignore sender parameter update errors
+                              }
+                            }
                             void startBroadcast(next);
                           }
                         }}
@@ -2144,6 +2198,27 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 </span>
               </span>
             </div>
+          </div>
+        )}
+
+        {/* Host Background-Tab Warning Banner */}
+        {!isFullscreen && isHost && isHostTabHiddenWarning && (
+          <div className="flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-100">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>
+                Keep this browser tab visible on screen — minimizing or
+                switching tabs pauses video frames for guests
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsHostTabHiddenWarning(false)}
+              aria-label="Dismiss background tab warning"
+              className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
