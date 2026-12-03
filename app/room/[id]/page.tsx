@@ -593,6 +593,34 @@ function LocalVoiceMuteController({
     }
   }, [room, micTracks, locallyMutedIds]);
 
+  useEffect(() => {
+    const enforceLocalMicAec = () => {
+      for (const pub of room.localParticipant.audioTrackPublications.values()) {
+        if (pub.source !== Track.Source.Microphone) continue;
+        const track = pub.track;
+        if (!track) continue;
+        track.mediaStreamTrack
+          ?.applyConstraints({
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          })
+          .catch(() => {});
+        for (const el of track.attachedElements) {
+          el.muted = true;
+        }
+      }
+    };
+
+    enforceLocalMicAec();
+    room.on(RoomEvent.LocalTrackPublished, enforceLocalMicAec);
+    room.on(RoomEvent.TrackUnmuted, enforceLocalMicAec);
+    return () => {
+      room.off(RoomEvent.LocalTrackPublished, enforceLocalMicAec);
+      room.off(RoomEvent.TrackUnmuted, enforceLocalMicAec);
+    };
+  }, [room]);
+
   return null;
 }
 
@@ -3563,8 +3591,6 @@ function RoomPageInner() {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
-            sampleRate: 48000,
-            channelCount: 1,
           },
           videoCaptureDefaults: {
             resolution: VideoPresets.h720.resolution,
