@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
   ConnectionState,
@@ -330,6 +331,10 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     );
     const [isExtractingSub, setIsExtractingSub] = useState(false);
     const [showSubMenu, setShowSubMenu] = useState(false);
+    const [popoverPos, setPopoverPos] = useState<{
+      top: number;
+      left: number;
+    } | null>(null);
     const [activeCueText, setActiveCueText] = useState("");
 
     const selectedFileRef = useRef<File | null>(null);
@@ -354,6 +359,21 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const subCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
     const activeSubCuesRef = useRef<SubtitleCue[]>([]);
     const toolbarPopoverRef = useRef<HTMLDivElement | null>(null);
+    const audioBtnRef = useRef<HTMLButtonElement | null>(null);
+    const subBtnRef = useRef<HTMLButtonElement | null>(null);
+
+    const computePopoverPos = useCallback((btn: HTMLButtonElement | null) => {
+      if (!btn || typeof window === "undefined") return null;
+      const rect = btn.getBoundingClientRect();
+      const menuWidth = Math.min(260, window.innerWidth - 24);
+      const top = Math.min(
+        rect.bottom + 8,
+        Math.max(12, window.innerHeight - 260)
+      );
+      const maxLeft = Math.max(12, window.innerWidth - menuWidth - 12);
+      const left = Math.min(maxLeft, Math.max(12, rect.left));
+      return { top, left };
+    }, []);
 
     useEffect(() => {
       onTimeUpdateRef.current = onTimeUpdate;
@@ -363,23 +383,39 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       activeAudioIndexRef.current = activeAudioIndex;
     }, [activeAudioIndex]);
 
-    // Close Audio / Subtitle popovers on outside click
+    // Close Audio / Subtitle popovers on outside pointerdown or Escape, and update on resize
     useEffect(() => {
       if (!showAudioMenu && !showSubMenu) return;
-      const handleOutside = (e: MouseEvent) => {
+
+      const handleOutside = (e: PointerEvent) => {
         const target = e.target as HTMLElement | null;
-        if (
-          toolbarPopoverRef.current &&
-          target &&
-          !toolbarPopoverRef.current.contains(target)
-        ) {
+        if (target && !target.closest("[data-toolbar-popover]")) {
           setShowAudioMenu(false);
           setShowSubMenu(false);
         }
       };
-      document.addEventListener("mousedown", handleOutside);
-      return () => document.removeEventListener("mousedown", handleOutside);
-    }, [showAudioMenu, showSubMenu]);
+
+      const handleKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          setShowAudioMenu(false);
+          setShowSubMenu(false);
+        }
+      };
+
+      const handleResize = () => {
+        const btn = showAudioMenu ? audioBtnRef.current : subBtnRef.current;
+        setPopoverPos(computePopoverPos(btn));
+      };
+
+      document.addEventListener("pointerdown", handleOutside);
+      window.addEventListener("keydown", handleKeyDown);
+      window.addEventListener("resize", handleResize);
+      return () => {
+        document.removeEventListener("pointerdown", handleOutside);
+        window.removeEventListener("keydown", handleKeyDown);
+        window.removeEventListener("resize", handleResize);
+      };
+    }, [showAudioMenu, showSubMenu, computePopoverPos]);
 
     const [remoteStreamState, setRemoteStreamState] = useState<{
       videoSid: string | null;
@@ -1645,13 +1681,20 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
               {objectUrl && (
                 <>
-                  {/* Audio Track Switcher Button + Popover */}
+                  {/* Audio Track Switcher Button + Portal Popover */}
                   <div className="relative">
                     <button
+                      ref={audioBtnRef}
+                      data-toolbar-popover
                       type="button"
                       onClick={() => {
-                        setShowAudioMenu((p) => !p);
-                        setShowSubMenu(false);
+                        if (showAudioMenu) {
+                          setShowAudioMenu(false);
+                        } else {
+                          setShowSubMenu(false);
+                          setPopoverPos(computePopoverPos(audioBtnRef.current));
+                          setShowAudioMenu(true);
+                        }
                       }}
                       title="Audio Track"
                       aria-label="Audio Track"
@@ -1668,58 +1711,76 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                       )}
                     </button>
 
-                    {showAudioMenu && (
-                      <div className="absolute right-0 top-full z-50 mt-1.5 w-60 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 shadow-2xl">
-                        <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                          <span>Audio Tracks</span>
-                          {isProbingTracks && (
-                            <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                    {showAudioMenu &&
+                      popoverPos &&
+                      typeof document !== "undefined" &&
+                      createPortal(
+                        <div
+                          data-toolbar-popover
+                          style={{
+                            top: popoverPos.top,
+                            left: popoverPos.left,
+                          }}
+                          className="fixed z-[70] w-[260px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-xl"
+                        >
+                          <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                            <span>Audio Tracks</span>
+                            {isProbingTracks && (
+                              <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                            )}
+                          </div>
+                          {audioTracks.length === 0 ? (
+                            <p className="px-2 py-1.5 text-[11px] text-zinc-400">
+                              {isProbingTracks
+                                ? "Scanning audio tracks..."
+                                : "Default audio track"}
+                            </p>
+                          ) : (
+                            audioTracks.map((t) => {
+                              const isActive = activeAudioIndex === t.audioIndex;
+                              const label = `${t.audioIndex + 1}. ${formatLangLabel(
+                                t.lang
+                              )} • ${t.codec.toUpperCase()}`;
+                              return (
+                                <button
+                                  key={t.audioIndex}
+                                  type="button"
+                                  onClick={() => void handleSelectAudioTrack(t)}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                    isActive
+                                      ? "bg-amber-500/20 font-semibold text-amber-200"
+                                      : "text-zinc-200 hover:bg-white/10"
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {t.title ? `${label} (${t.title})` : label}
+                                  </span>
+                                  {isActive && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                  )}
+                                </button>
+                              );
+                            })
                           )}
-                        </div>
-                        {audioTracks.length === 0 ? (
-                          <p className="px-2 py-1.5 text-[11px] text-zinc-400">
-                            {isProbingTracks
-                              ? "Scanning audio tracks..."
-                              : "Default audio track"}
-                          </p>
-                        ) : (
-                          audioTracks.map((t) => {
-                            const isActive = activeAudioIndex === t.audioIndex;
-                            const label = `${t.audioIndex + 1}. ${formatLangLabel(
-                              t.lang
-                            )} • ${t.codec.toUpperCase()}`;
-                            return (
-                              <button
-                                key={t.audioIndex}
-                                type="button"
-                                onClick={() => void handleSelectAudioTrack(t)}
-                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                                  isActive
-                                    ? "bg-amber-500/20 font-semibold text-amber-200"
-                                    : "text-zinc-200 hover:bg-white/10"
-                                }`}
-                              >
-                                <span className="truncate">
-                                  {t.title ? `${label} (${t.title})` : label}
-                                </span>
-                                {isActive && (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                                )}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    )}
+                        </div>,
+                        document.body
+                      )}
                   </div>
 
-                  {/* Subtitles Button + Popover */}
+                  {/* Subtitles Button + Portal Popover */}
                   <div className="relative">
                     <button
+                      ref={subBtnRef}
+                      data-toolbar-popover
                       type="button"
                       onClick={() => {
-                        setShowSubMenu((p) => !p);
-                        setShowAudioMenu(false);
+                        if (showSubMenu) {
+                          setShowSubMenu(false);
+                        } else {
+                          setShowAudioMenu(false);
+                          setPopoverPos(computePopoverPos(subBtnRef.current));
+                          setShowSubMenu(true);
+                        }
                       }}
                       title="Subtitles"
                       aria-label="Subtitles"
@@ -1736,110 +1797,121 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                       )}
                     </button>
 
-                    {showSubMenu && (
-                      <div className="absolute right-0 top-full z-50 mt-1.5 w-64 overflow-hidden rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 shadow-2xl">
-                        <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                          <span>Subtitles</span>
-                          {isProbingTracks && (
-                            <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            activeSubCuesRef.current = [];
-                            setActiveSubKey("off");
-                            setActiveCueText("");
-                            setShowSubMenu(false);
+                    {showSubMenu &&
+                      popoverPos &&
+                      typeof document !== "undefined" &&
+                      createPortal(
+                        <div
+                          data-toolbar-popover
+                          style={{
+                            top: popoverPos.top,
+                            left: popoverPos.left,
                           }}
-                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                            activeSubKey === "off"
-                              ? "bg-amber-500/20 font-semibold text-amber-200"
-                              : "text-zinc-200 hover:bg-white/10"
-                          }`}
+                          className="fixed z-[70] w-[260px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-xl"
                         >
-                          <span>Off</span>
-                          {activeSubKey === "off" && (
-                            <Check className="h-3.5 w-3.5 text-amber-400" />
-                          )}
-                        </button>
+                          <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                            <span>Subtitles</span>
+                            {isProbingTracks && (
+                              <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                            )}
+                          </div>
 
-                        {subtitleTracks.map((t) => {
-                          const key = `emb:${t.subIndex}`;
-                          const isActive = activeSubKey === key;
-                          const label = `${t.subIndex + 1}. ${formatLangLabel(
-                            t.lang
-                          )}${t.title ? ` (${t.title})` : ""}`;
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              disabled={!t.isTextSubtitle}
-                              onClick={() =>
-                                void handleSelectEmbeddedSubtitle(t)
-                              }
-                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                                !t.isTextSubtitle
-                                  ? "cursor-not-allowed text-zinc-500 opacity-60"
-                                  : isActive
-                                  ? "bg-amber-500/20 font-semibold text-amber-200"
-                                  : "text-zinc-200 hover:bg-white/10"
-                              }`}
-                            >
-                              <span className="truncate">
-                                {t.isTextSubtitle
-                                  ? label
-                                  : `${label} — Image sub (not supported)`}
-                              </span>
-                              {isActive && (
-                                <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                              )}
-                            </button>
-                          );
-                        })}
-
-                        {externalSubLabel && (
                           <button
                             type="button"
                             onClick={() => {
-                              const key = `ext:${externalSubLabel}`;
-                              const cues = subCacheRef.current.get(key) ?? [];
-                              activeSubCuesRef.current = cues;
-                              setActiveSubKey(key);
-                              setActiveCueText(
-                                findActiveCueText(
-                                  cues,
-                                  videoRef.current?.currentTime ?? 0
-                                )
-                              );
+                              activeSubCuesRef.current = [];
+                              setActiveSubKey("off");
+                              setActiveCueText("");
                               setShowSubMenu(false);
                             }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                              activeSubKey === `ext:${externalSubLabel}`
+                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                              activeSubKey === "off"
                                 ? "bg-amber-500/20 font-semibold text-amber-200"
                                 : "text-zinc-200 hover:bg-white/10"
                             }`}
                           >
-                            <span className="truncate">{externalSubLabel}</span>
-                            {activeSubKey === `ext:${externalSubLabel}` && (
-                              <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                            <span>Off</span>
+                            {activeSubKey === "off" && (
+                              <Check className="h-3.5 w-3.5 text-amber-400" />
                             )}
                           </button>
-                        )}
 
-                        <div className="my-1 h-px bg-white/[0.08]" />
+                          {subtitleTracks.map((t) => {
+                            const key = `emb:${t.subIndex}`;
+                            const isActive = activeSubKey === key;
+                            const label = `${t.subIndex + 1}. ${formatLangLabel(
+                              t.lang
+                            )}${t.title ? ` (${t.title})` : ""}`;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                disabled={!t.isTextSubtitle}
+                                onClick={() =>
+                                  void handleSelectEmbeddedSubtitle(t)
+                                }
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                  !t.isTextSubtitle
+                                    ? "cursor-not-allowed text-zinc-500 opacity-60"
+                                    : isActive
+                                    ? "bg-amber-500/20 font-semibold text-amber-200"
+                                    : "text-zinc-200 hover:bg-white/10"
+                                }`}
+                              >
+                                <span className="truncate">
+                                  {t.isTextSubtitle
+                                    ? label
+                                    : `${label} — Image sub (not supported)`}
+                                </span>
+                                {isActive && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                )}
+                              </button>
+                            );
+                          })}
 
-                        <button
-                          type="button"
-                          onClick={() => subFileInputRef.current?.click()}
-                          className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-amber-400 transition hover:bg-white/10"
-                        >
-                          <Upload className="h-3.5 w-3.5" />
-                          <span>+ Load .srt / .vtt file</span>
-                        </button>
-                      </div>
-                    )}
+                          {externalSubLabel && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const key = `ext:${externalSubLabel}`;
+                                const cues = subCacheRef.current.get(key) ?? [];
+                                activeSubCuesRef.current = cues;
+                                setActiveSubKey(key);
+                                setActiveCueText(
+                                  findActiveCueText(
+                                    cues,
+                                    videoRef.current?.currentTime ?? 0
+                                  )
+                                );
+                                setShowSubMenu(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                activeSubKey === `ext:${externalSubLabel}`
+                                  ? "bg-amber-500/20 font-semibold text-amber-200"
+                                  : "text-zinc-200 hover:bg-white/10"
+                              }`}
+                            >
+                              <span className="truncate">{externalSubLabel}</span>
+                              {activeSubKey === `ext:${externalSubLabel}` && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                              )}
+                            </button>
+                          )}
+
+                          <div className="my-1 h-px bg-white/[0.08]" />
+
+                          <button
+                            type="button"
+                            onClick={() => subFileInputRef.current?.click()}
+                            className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-amber-400 transition hover:bg-white/10"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            <span>+ Load .srt / .vtt file</span>
+                          </button>
+                        </div>,
+                        document.body
+                      )}
                   </div>
 
                   {isHost && room && room.state === ConnectionState.Connected && (
@@ -2007,8 +2079,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         {/* Compact Obsidian & Amber Dolby/DTS Prompt & Mobile >4GB Hint Bar */}
         {!isFullscreen &&
           fileName &&
-          (isTranscoding ||
-            audioReadyBanner ||
+          !isTranscoding &&
+          (audioReadyBanner ||
             unsupportedCodecPrompt ||
             mobileLargeFileHint) && (() => {
             const nativeAltTrack = unsupportedCodecPrompt
