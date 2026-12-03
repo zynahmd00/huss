@@ -299,7 +299,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const workerRef = useRef<Worker | null>(null);
     const workerUrlRef = useRef<string | null>(null);
     const rvfcIdRef = useRef<number | null>(null);
-    const fallbackTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const rafIdRef = useRef<number | null>(null);
     const lastDrawnTimeRef = useRef<number>(-1);
     const lastDrawnCueRef = useRef<string>("");
     const isPublishingRef = useRef(false);
@@ -726,9 +726,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         }
         rvfcIdRef.current = null;
       }
-      if (fallbackTimerRef.current) {
-        clearInterval(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
       }
       if (workerRef.current) {
         try {
@@ -883,31 +883,65 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
           drawFrame(true);
 
+          // Unthrottled Web Worker 24fps (42ms) clock for background tabs when document.hidden is true
+          const workerCode = `
+            let timer = null;
+            self.onmessage = (e) => {
+              if (e.data === "start") {
+                if (timer) clearInterval(timer);
+                timer = setInterval(() => self.postMessage("tick"), 42);
+              } else if (e.data === "stop") {
+                if (timer) { clearInterval(timer); timer = null; }
+              }
+            };
+          `;
+          const workerBlob = new Blob([workerCode], {
+            type: "application/javascript",
+          });
+          const workerUrl = URL.createObjectURL(workerBlob);
+          const worker = new Worker(workerUrl);
+          workerRef.current = worker;
+          workerUrlRef.current = workerUrl;
+
+          worker.onmessage = () => {
+            if (document.hidden) {
+              drawFrame(false);
+              videoTrack.requestFrame?.();
+            } else if (videoEl.paused) {
+              drawFrame(false);
+            }
+          };
+          worker.postMessage("start");
+
+          // Foreground tear-free frame sync via requestVideoFrameCallback (or requestAnimationFrame fallback)
           if (typeof videoEl.requestVideoFrameCallback === "function") {
             const onVideoFrame = () => {
-              drawFrame(true);
+              if (!document.hidden) {
+                drawFrame(true);
+              }
               if (videoRef.current === videoEl && canvasRef.current === canvas) {
                 rvfcIdRef.current =
                   videoEl.requestVideoFrameCallback?.(onVideoFrame) ?? null;
               }
             };
             rvfcIdRef.current = videoEl.requestVideoFrameCallback(onVideoFrame);
-
-            // Lightweight 250ms cue-check while paused so subtitle changes still render
-            fallbackTimerRef.current = setInterval(() => {
-              if (videoEl.paused) {
+          } else {
+            const onRaf = () => {
+              if (!document.hidden) {
                 drawFrame(false);
               }
-            }, 250);
-          } else {
-            // 42ms (~24fps) fallback timer when requestVideoFrameCallback is unavailable
-            fallbackTimerRef.current = setInterval(() => {
-              drawFrame(false);
-            }, 42);
+              if (videoRef.current === videoEl && canvasRef.current === canvas) {
+                rafIdRef.current = requestAnimationFrame(onRaf);
+              }
+            };
+            rafIdRef.current = requestAnimationFrame(onRaf);
           }
 
-          // Shared Web Audio mixBus (supports instant mid-stream language switching)
+          // Shared Web Audio mixBus (keep videoEl.muted = false so Chrome keeps decoding frames in background tabs)
           const pipeline = await ensureSharedAudioPipeline();
+          if (pipeline) {
+            videoEl.muted = false;
+          }
           const audioTrack = pipeline?.dest.stream.getAudioTracks()[0];
 
           const pubs: LocalTrackPublication[] = [];
@@ -2288,22 +2322,34 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
         {/* Host Background-Tab Warning Banner */}
         {!isFullscreen && isHost && isHostTabHiddenWarning && (
-          <div className="flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-100">
             <div className="flex items-center gap-2">
               <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
               <span>
-                Keep this browser tab visible on screen — minimizing or
-                switching tabs pauses video frames for guests
+                Streaming in background tab — keep Chrome unminimized (or use
+                PiP) so video frames stay smooth
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setIsHostTabHiddenWarning(false)}
-              aria-label="Dismiss background tab warning"
-              className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              {typeof document !== "undefined" &&
+                document.pictureInPictureEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePip()}
+                    className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                  >
+                    Open PiP
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setIsHostTabHiddenWarning(false)}
+                aria-label="Dismiss background tab warning"
+                className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
