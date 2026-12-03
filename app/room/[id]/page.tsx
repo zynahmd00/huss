@@ -716,9 +716,13 @@ function formatMediaError(err: unknown, deviceLabel: string): string {
 
   if (
     name === "NotAllowedError" ||
+    name === "PermissionDeniedError" ||
     message.toLowerCase().includes("permission") ||
     message.toLowerCase().includes("denied")
   ) {
+    if (deviceLabel === "Microphone" || deviceLabel === "Camera") {
+      return "Mic/Camera blocked — close any floating bubbles/overlays or allow permissions in Chrome's address bar.";
+    }
     return `${deviceLabel} permission was denied. Allow access in your browser site settings and try again.`;
   }
   if (
@@ -753,8 +757,19 @@ function MediaControlBar({
     isScreenShareEnabled,
   } = useLocalParticipant();
 
+  const micEnabled = isMicrophoneEnabled && localParticipant.isMicrophoneEnabled;
+  const camEnabled = isCameraEnabled && localParticipant.isCameraEnabled;
+
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!mediaError) return;
+    const timer = window.setTimeout(() => {
+      setMediaError(null);
+    }, 5500);
+    return () => window.clearTimeout(timer);
+  }, [mediaError]);
 
   const isConnected = room.state === ConnectionState.Connected;
 
@@ -766,7 +781,7 @@ function MediaControlBar({
     setMediaError(null);
     setPendingAction("mic");
     try {
-      const nextEnabled = !isMicrophoneEnabled;
+      const nextEnabled = !localParticipant.isMicrophoneEnabled;
       await localParticipant.setMicrophoneEnabled(
         nextEnabled,
         nextEnabled
@@ -792,7 +807,8 @@ function MediaControlBar({
     setMediaError(null);
     setPendingAction("camera");
     try {
-      await localParticipant.setCameraEnabled(!isCameraEnabled);
+      const nextEnabled = !localParticipant.isCameraEnabled;
+      await localParticipant.setCameraEnabled(nextEnabled);
     } catch (err) {
       setMediaError(formatMediaError(err, "Camera"));
     } finally {
@@ -830,22 +846,29 @@ function MediaControlBar({
 
   return (
     <div className="flex flex-col gap-1.5">
-      {mediaError && (
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-400" />
-            <span>{mediaError}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setMediaError(null)}
-            aria-label="Dismiss error"
-            className="rounded p-0.5 text-red-300 hover:bg-red-900/60"
+      {mediaError &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto fixed left-1/2 top-4 z-[120] flex w-[min(92vw,34rem)] -translate-x-1/2 items-center justify-between gap-2.5 rounded-xl border border-rose-500/40 bg-zinc-950/90 px-3.5 py-2.5 text-xs text-rose-200 shadow-2xl backdrop-blur-md"
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+              <span>{mediaError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMediaError(null)}
+              aria-label="Dismiss error"
+              className="shrink-0 rounded-md p-1 text-rose-300 transition hover:bg-rose-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>,
+          document.body
+        )}
 
       <div
         className={`grid gap-2 px-3 py-1.5 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-2 lg:p-0 ${
@@ -856,20 +879,20 @@ function MediaControlBar({
           type="button"
           onClick={() => void toggleMic()}
           disabled={pendingAction === "mic"}
-          aria-label={isMicrophoneEnabled ? "Mute microphone" : "Unmute microphone"}
+          aria-label={micEnabled ? "Mute microphone" : "Unmute microphone"}
           className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
-            isMicrophoneEnabled
+            micEnabled
               ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
               : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
           }`}
         >
-          {isMicrophoneEnabled ? (
+          {micEnabled ? (
             <Mic className="h-4 w-4 text-amber-400" />
           ) : (
             <MicOff className="h-4 w-4 text-zinc-400" />
           )}
           <span className="hidden lg:inline">
-            {isMicrophoneEnabled ? "Mic On" : "Mic Off"}
+            {micEnabled ? "Mic On" : "Mic Off"}
           </span>
         </button>
 
@@ -877,20 +900,20 @@ function MediaControlBar({
           type="button"
           onClick={() => void toggleCamera()}
           disabled={pendingAction === "camera"}
-          aria-label={isCameraEnabled ? "Turn camera off" : "Turn camera on"}
+          aria-label={camEnabled ? "Turn camera off" : "Turn camera on"}
           className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
-            isCameraEnabled
+            camEnabled
               ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
               : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
           }`}
         >
-          {isCameraEnabled ? (
+          {camEnabled ? (
             <Video className="h-4 w-4 text-amber-400" />
           ) : (
             <VideoOff className="h-4 w-4 text-zinc-400" />
           )}
           <span className="hidden lg:inline">
-            {isCameraEnabled ? "Cam On" : "Cam Off"}
+            {camEnabled ? "Cam On" : "Cam Off"}
           </span>
         </button>
 
