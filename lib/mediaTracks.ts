@@ -333,6 +333,90 @@ export async function probeMediaTracks(file: File): Promise<ProbedMediaTracks> {
   });
 }
 
+async function transcodeAudioToAac(
+  ffmpeg: FFmpegFSInstance,
+  inputPath: string,
+  audioIndex: number,
+  outName: string,
+  currentGen: number
+): Promise<void> {
+  const recentLogs: string[] = [];
+  const onLog = ({ message }: { type: string; message: string }) => {
+    if (currentGen !== jobGeneration) return;
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    recentLogs.push(trimmed);
+    if (recentLogs.length > 8) {
+      recentLogs.shift();
+    }
+  };
+
+  ffmpeg.on("log", onLog);
+  try {
+    let code = await ffmpeg.exec([
+      "-i",
+      inputPath,
+      "-vn",
+      "-sn",
+      "-map",
+      `0:a:${audioIndex}`,
+      "-ac",
+      "2",
+      "-ar",
+      "44100",
+      "-c:a",
+      "aac",
+      "-aac_coder",
+      "fast",
+      "-b:a",
+      "128k",
+      "-y",
+      outName,
+    ]);
+    if (currentGen !== jobGeneration) {
+      throw new Error("Audio conversion cancelled");
+    }
+
+    if (code !== 0) {
+      // Retry with minimal baseline AAC command
+      code = await ffmpeg.exec([
+        "-i",
+        inputPath,
+        "-vn",
+        "-sn",
+        "-map",
+        `0:a:${audioIndex}`,
+        "-ac",
+        "2",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-y",
+        outName,
+      ]);
+      if (currentGen !== jobGeneration) {
+        throw new Error("Audio conversion cancelled");
+      }
+    }
+
+    if (code !== 0) {
+      const detail = recentLogs[recentLogs.length - 1];
+      throw new Error(
+        `FFmpeg audio conversion failed (code ${code})${
+          detail ? `: ${detail}` : ""
+        }`
+      );
+    }
+  } finally {
+    try {
+      ffmpeg.off("log", onLog);
+    } catch {
+      // Ignore if terminated
+    }
+  }
+}
+
 export async function extractAudioTrack(
   file: File,
   audioIndex: number,
@@ -407,10 +491,6 @@ export async function extractAudioTrack(
         const copyOut = `track_${audioIndex}.${copyExt}`;
         try {
           const code = await ffmpeg.exec([
-            "-discard:v",
-            "all",
-            "-discard:s",
-            "all",
             "-i",
             inputPath,
             "-vn",
@@ -443,38 +523,13 @@ export async function extractAudioTrack(
         throw new Error("Audio extraction cancelled");
       }
       const aacOut = `track_${audioIndex}.m4a`;
-      const code = await ffmpeg.exec([
-        "-discard:v",
-        "all",
-        "-discard:s",
-        "all",
-        "-request_channels",
-        "2",
-        "-i",
+      await transcodeAudioToAac(
+        ffmpeg,
         inputPath,
-        "-vn",
-        "-sn",
-        "-map",
-        `0:a:${audioIndex}`,
-        "-ac",
-        "2",
-        "-ar",
-        "44100",
-        "-c:a",
-        "aac",
-        "-aac_coder",
-        "fast",
-        "-b:a",
-        "128k",
-        "-y",
+        audioIndex,
         aacOut,
-      ]);
-      if (currentGen !== jobGeneration) {
-        throw new Error("Audio extraction cancelled");
-      }
-      if (code !== 0) {
-        throw new Error(`FFmpeg audio extraction failed with code ${code}`);
-      }
+        currentGen
+      );
       return await tryReadBlobUrl(aacOut, "audio/mp4");
     } finally {
       if (onProgress) {
@@ -516,38 +571,13 @@ export async function repairAudioTrack(
     }
 
     try {
-      const code = await ffmpeg.exec([
-        "-discard:v",
-        "all",
-        "-discard:s",
-        "all",
-        "-request_channels",
-        "2",
-        "-i",
+      await transcodeAudioToAac(
+        ffmpeg,
         inputPath,
-        "-vn",
-        "-sn",
-        "-map",
-        `0:a:${audioIndex}`,
-        "-ac",
-        "2",
-        "-ar",
-        "44100",
-        "-c:a",
-        "aac",
-        "-aac_coder",
-        "fast",
-        "-b:a",
-        "128k",
-        "-y",
+        audioIndex,
         outName,
-      ]);
-      if (currentGen !== jobGeneration) {
-        throw new Error("Audio repair cancelled");
-      }
-      if (code !== 0) {
-        throw new Error(`FFmpeg audio repair failed with code ${code}`);
-      }
+        currentGen
+      );
 
       const data = await ffmpeg.readFile(outName);
       if (currentGen !== jobGeneration) {
