@@ -2447,6 +2447,31 @@ function RoomPageInner() {
         }
       }
 
+      let resolvedUserId = userId;
+      if (!resolvedUserId) {
+        try {
+          let uid = localStorage.getItem("huss_user_id");
+          if (!uid || !uid.trim()) {
+            uid =
+              typeof crypto !== "undefined" &&
+              typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : `${Date.now()}-${Math.random()}`;
+            localStorage.setItem("huss_user_id", uid);
+          }
+          resolvedUserId = uid.trim();
+        } catch {
+          resolvedUserId = `${Date.now()}-${Math.random()}`;
+        }
+      }
+
+      let claimHost = false;
+      try {
+        claimHost = sessionStorage.getItem(`huss_creator_${roomId}`) === "1";
+      } catch {
+        claimHost = false;
+      }
+
       try {
         const res = await fetch("/api/livekit", {
           method: "POST",
@@ -2455,7 +2480,8 @@ function RoomPageInner() {
             room: roomId,
             username: displayName,
             avatar: profile.avatar,
-            ...(userId ? { userId } : {}),
+            userId: resolvedUserId,
+            claimHost,
             ...(pinToSend ? { pin: pinToSend } : {}),
           }),
         });

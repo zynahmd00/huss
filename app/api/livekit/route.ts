@@ -160,6 +160,7 @@ export async function POST(req: NextRequest) {
     avatar?: unknown;
     pin?: unknown;
     userId?: unknown;
+    claimHost?: unknown;
   };
   try {
     body = (await req.json()) as typeof body;
@@ -177,7 +178,8 @@ export async function POST(req: NextRequest) {
   const avatar =
     rawAvatar && rawAvatar.length <= 16000 ? rawAvatar : "preset:cinema-cat";
   const pin = typeof body.pin === "string" ? body.pin.trim() : "";
-  const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+  const normalizedUserId = String(body.userId || "").trim();
+  const claimHost = body.claimHost === true;
 
   if (!roomName) {
     return NextResponse.json(
@@ -225,10 +227,14 @@ export async function POST(req: NextRequest) {
     const livekitHost = toLiveKitHttpHost(rawLivekitUrl);
     const roomService = new RoomServiceClient(livekitHost, apiKey, apiSecret);
 
-    const validateExistingRoom = (existingRoom: {
+    const validateExistingRoom = async (existingRoom: {
       numParticipants: number;
       metadata?: string;
-    }): { errorResponse?: NextResponse; hasPin: boolean; isHost: boolean } => {
+    }): Promise<{
+      errorResponse?: NextResponse;
+      hasPin: boolean;
+      isHost: boolean;
+    }> => {
       if (existingRoom.numParticipants >= MAX_ROOM_PARTICIPANTS) {
         return {
           hasPin: false,
@@ -244,15 +250,23 @@ export async function POST(req: NextRequest) {
       }
 
       const meta = parseRoomMetadata(existingRoom.metadata);
-      const isHost = Boolean(
-        meta.hostUserId && userId && meta.hostUserId === userId
-      );
+      let rawMeta: Record<string, unknown> = {};
+      if (existingRoom.metadata) {
+        try {
+          rawMeta = JSON.parse(existingRoom.metadata) as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          rawMeta = {};
+        }
+      }
 
       if (meta.pinHash) {
         if (!pin || hashPin(pin, roomName, apiSecret) !== meta.pinHash) {
           return {
             hasPin: true,
-            isHost,
+            isHost: false,
             errorResponse: NextResponse.json(
               {
                 error: pin
@@ -264,10 +278,31 @@ export async function POST(req: NextRequest) {
             ),
           };
         }
-        return { hasPin: true, isHost };
       }
 
-      return { hasPin: false, isHost };
+      let resolvedIsHost = false;
+      if (!meta.hostUserId) {
+        if (
+          normalizedUserId &&
+          (claimHost || existingRoom.numParticipants <= 1)
+        ) {
+          try {
+            await roomService.updateRoomMetadata(
+              roomName,
+              JSON.stringify({ ...rawMeta, hostUserId: normalizedUserId })
+            );
+            resolvedIsHost = true;
+          } catch (err) {
+            console.warn("Failed to auto-heal hostUserId:", err);
+          }
+        }
+      } else {
+        resolvedIsHost = Boolean(
+          normalizedUserId && meta.hostUserId === normalizedUserId
+        );
+      }
+
+      return { hasPin: Boolean(meta.pinHash), isHost: resolvedIsHost };
     };
 
     let existingRoomHasPin = false;
@@ -275,16 +310,15 @@ export async function POST(req: NextRequest) {
     const existingRooms = await roomService.listRooms([roomName]);
 
     if (existingRooms.length > 0) {
-      const check = validateExistingRoom(existingRooms[0]);
+      const check = await validateExistingRoom(existingRooms[0]);
       if (check.errorResponse) return check.errorResponse;
       existingRoomHasPin = check.hasPin;
       isHost = check.isHost;
     } else {
-      const metaObj: { pinHash?: string; hostUserId?: string } = {};
-      if (userId) metaObj.hostUserId = userId;
-      if (pin) metaObj.pinHash = hashPin(pin, roomName, apiSecret);
-      const roomMetadata =
-        Object.keys(metaObj).length > 0 ? JSON.stringify(metaObj) : "";
+      const roomMetadata = JSON.stringify({
+        pinHash: pin ? hashPin(pin, roomName, apiSecret) : "",
+        hostUserId: normalizedUserId,
+      });
 
       try {
         await roomService.createRoom({
@@ -293,11 +327,11 @@ export async function POST(req: NextRequest) {
           emptyTimeout: 300,
           metadata: roomMetadata,
         });
-        isHost = Boolean(userId);
+        isHost = true;
       } catch (createErr) {
         const retryRooms = await roomService.listRooms([roomName]);
         if (retryRooms.length > 0) {
-          const check = validateExistingRoom(retryRooms[0]);
+          const check = await validateExistingRoom(retryRooms[0]);
           if (check.errorResponse) return check.errorResponse;
           existingRoomHasPin = check.hasPin;
           isHost = check.isHost;

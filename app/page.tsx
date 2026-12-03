@@ -82,14 +82,15 @@ export default function LobbyPage() {
     saveStoredProfile({ ...profile, displayName: trimmedName });
 
     const newRoomId = generateRoomId(6);
-    if (trimmedPin) {
-      try {
+    try {
+      sessionStorage.setItem(`huss_creator_${newRoomId}`, "1");
+      if (trimmedPin) {
         sessionStorage.setItem(`huss_pin_${newRoomId}`, trimmedPin);
-      } catch {
-        // Ignore sessionStorage errors
       }
+    } catch {
+      // Ignore sessionStorage errors
     }
-    router.push(`/room/${newRoomId}?host=1`);
+    router.push(`/room/${newRoomId}`);
   };
 
   const handleJoinRoom = async (e: React.FormEvent) => {
