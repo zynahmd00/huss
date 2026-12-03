@@ -26,7 +26,9 @@ const ID_BLOCK_DURATION = 0x9b;
 const ID_SIMPLE_BLOCK = 0xa3;
 
 const PROBE_BYTES = 8 * 1024 * 1024; // 8 MB
-const CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB
+const TAIL_PROBE_BYTES = 4 * 1024 * 1024; // 4 MB
+const CHUNK_BYTES = 16 * 1024 * 1024; // 16 MB
+const YIELD_EVERY_BYTES = 128 * 1024 * 1024; // 128 MB
 
 const MKV_CODEC_MAP: Record<string, string> = {
   A_AAC: "aac",
@@ -59,6 +61,7 @@ const TEXT_SUBTITLE_CODECS = new Set([
   "ass",
   "ssa",
   "webvtt",
+  "mov_text",
   "text",
 ]);
 
@@ -289,6 +292,123 @@ export async function probeMkvTracks(
     pos = dataEnd;
   }
 
+  if (!foundTracks && file.size > PROBE_BYTES) {
+    const tailStart = Math.max(PROBE_BYTES, file.size - TAIL_PROBE_BYTES);
+    const tailBuf = new Uint8Array(
+      await file.slice(tailStart, file.size).arrayBuffer()
+    );
+    // Scan tail buffer for Top-Level Info (0x1549A966) or Tracks (0x1654AE6B)
+    for (let i = 0; i + 6 < tailBuf.length; i++) {
+      if (
+        tailBuf[i] === 0x15 &&
+        tailBuf[i + 1] === 0x49 &&
+        tailBuf[i + 2] === 0xa9 &&
+        tailBuf[i + 3] === 0x66
+      ) {
+        const iSize = readVintValue(tailBuf, i + 4);
+        if (iSize && iSize.value > 0 && iSize.value < 1024 * 1024) {
+          let infoPos = i + 4 + iSize.length;
+          const infoEnd = Math.min(tailBuf.length, infoPos + iSize.value);
+          while (infoPos < infoEnd) {
+            const subId = readElementId(tailBuf, infoPos);
+            if (!subId) break;
+            const subSize = readVintValue(tailBuf, infoPos + subId.length);
+            if (!subSize || subSize.value < 0) break;
+            const sStart = infoPos + subId.length + subSize.length;
+            const sEnd = Math.min(infoEnd, sStart + subSize.value);
+            if (subId.id === ID_TIMESTAMP_SCALE && subSize.value <= 8) {
+              timestampScale =
+                readUint(tailBuf, sStart, sEnd - sStart) || 1_000_000;
+            }
+            infoPos = sEnd;
+          }
+        }
+      } else if (
+        tailBuf[i] === 0x16 &&
+        tailBuf[i + 1] === 0x54 &&
+        tailBuf[i + 2] === 0xae &&
+        tailBuf[i + 3] === 0x6b
+      ) {
+        const tSize = readVintValue(tailBuf, i + 4);
+        if (tSize && tSize.value > 0 && tSize.value < TAIL_PROBE_BYTES) {
+          let trkPos = i + 4 + tSize.length;
+          const trkEnd = Math.min(tailBuf.length, trkPos + tSize.value);
+          while (trkPos < trkEnd) {
+            const tId = readElementId(tailBuf, trkPos);
+            if (!tId) break;
+            const entrySize = readVintValue(tailBuf, trkPos + tId.length);
+            if (!entrySize || entrySize.value < 0) break;
+            const tStart = trkPos + tId.length + entrySize.length;
+            const tEnd = Math.min(trkEnd, tStart + entrySize.value);
+            if (tId.id === ID_TRACK_ENTRY) {
+              let entryPos = tStart;
+              let trackNumber = 0;
+              let trackType = 0;
+              let codecId = "";
+              let lang = "und";
+              let title: string | undefined;
+
+              while (entryPos < tEnd) {
+                const eId = readElementId(tailBuf, entryPos);
+                if (!eId) break;
+                const eSize = readVintValue(tailBuf, entryPos + eId.length);
+                if (!eSize || eSize.value < 0) break;
+                const eStart = entryPos + eId.length + eSize.length;
+                const eEnd = Math.min(tEnd, eStart + eSize.value);
+                const len = eEnd - eStart;
+
+                if (eId.id === ID_TRACK_NUMBER && len <= 4) {
+                  trackNumber = readUint(tailBuf, eStart, len);
+                } else if (eId.id === ID_TRACK_TYPE && len <= 4) {
+                  trackType = readUint(tailBuf, eStart, len);
+                } else if (eId.id === ID_CODEC_ID) {
+                  codecId = readString(tailBuf, eStart, len);
+                } else if (
+                  (eId.id === ID_LANGUAGE || eId.id === ID_LANGUAGE_BCP47) &&
+                  len > 0
+                ) {
+                  const parsedLang = readString(
+                    tailBuf,
+                    eStart,
+                    len
+                  ).toLowerCase();
+                  if (parsedLang) lang = parsedLang;
+                } else if (eId.id === ID_NAME && len > 0) {
+                  title = readString(tailBuf, eStart, len) || undefined;
+                }
+                entryPos = eEnd;
+              }
+
+              const codec = mapMkvCodec(codecId);
+              if (trackType === 2 && trackNumber > 0) {
+                audioTracks.push({
+                  audioIndex: audioCounter++,
+                  lang,
+                  codec,
+                  ...(title ? { title } : {}),
+                });
+              } else if (trackType === 17 && trackNumber > 0) {
+                subtitleTracks.push({
+                  subIndex: subCounter++,
+                  lang,
+                  codec,
+                  isTextSubtitle: TEXT_SUBTITLE_CODECS.has(codec),
+                  mkvTrackNumber: trackNumber,
+                  ...(title ? { title } : {}),
+                });
+              }
+            }
+            trkPos = tEnd;
+          }
+          if (audioTracks.length > 0 || subtitleTracks.length > 0) {
+            foundTracks = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
   if (!foundTracks && audioTracks.length === 0 && subtitleTracks.length === 0) {
     return null;
   }
@@ -340,19 +460,31 @@ export async function extractMkvSubtitles(
   file: File,
   targetTrackNumber: number,
   codec: string,
-  timestampScale = 1_000_000
+  timestampScale = 1_000_000,
+  signal?: AbortSignal
 ): Promise<SubtitleCue[]> {
   const cues: SubtitleCue[] = [];
   let buf = new Uint8Array(0);
   let bufStart = 0;
   let pos = 0;
+  let lastYieldAt = 0;
 
   const absolutePos = () => bufStart + pos;
 
   const ensureBytes = async (needed: number): Promise<boolean> => {
+    if (signal?.aborted) {
+      throw new DOMException("Subtitle extraction aborted", "AbortError");
+    }
     if (pos + needed <= buf.length) return true;
     const abs = bufStart + pos;
     if (abs >= file.size) return false;
+    if (abs - lastYieldAt >= YIELD_EVERY_BYTES) {
+      lastYieldAt = abs;
+      await new Promise((r) => setTimeout(r, 0));
+      if (signal?.aborted) {
+        throw new DOMException("Subtitle extraction aborted", "AbortError");
+      }
+    }
     const end = Math.min(file.size, abs + Math.max(CHUNK_BYTES, needed));
     buf = new Uint8Array(await file.slice(abs, end).arrayBuffer());
     bufStart = abs;

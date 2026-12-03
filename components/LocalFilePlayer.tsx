@@ -358,6 +358,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const audioCacheRef = useRef<Map<string, string>>(new Map());
     const subCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
     const activeSubCuesRef = useRef<SubtitleCue[]>([]);
+    const subAbortRef = useRef<AbortController | null>(null);
     const timestampScaleRef = useRef<number>(1_000_000);
     const toolbarPopoverRef = useRef<HTMLDivElement | null>(null);
     const audioBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -916,6 +917,8 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     }, [isActiveMode, isBroadcasting, stopBroadcast]);
 
     const cleanupCachedMedia = useCallback(() => {
+      subAbortRef.current?.abort();
+      subAbortRef.current = null;
       for (const url of audioCacheRef.current.values()) {
         URL.revokeObjectURL(url);
       }
@@ -1337,6 +1340,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       await activateAltAudioUrl(blobUrl);
     };
 
+    const handleCancelSubExtraction = useCallback(() => {
+      subAbortRef.current?.abort();
+      subAbortRef.current = null;
+      setIsExtractingSub(false);
+    }, []);
+
     // Select an embedded subtitle track
     const handleSelectEmbeddedSubtitle = async (track: SubtitleTrackInfo) => {
       if (!track.isTextSubtitle) return;
@@ -1344,9 +1353,14 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       const file = selectedFileRef.current;
       if (!file) return;
 
+      subAbortRef.current?.abort();
+      subAbortRef.current = null;
+
       const key = `emb:${track.subIndex}`;
       let cues = subCacheRef.current.get(key);
       if (!cues) {
+        const controller = new AbortController();
+        subAbortRef.current = controller;
         setIsExtractingSub(true);
         setCodecError(null);
         try {
@@ -1354,19 +1368,34 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           cues = await extractSubtitleTrack(
             file,
             track,
-            timestampScaleRef.current
+            timestampScaleRef.current,
+            controller.signal
           );
+          if (controller.signal.aborted || selectedFileRef.current !== file) {
+            return;
+          }
           subCacheRef.current.set(key, cues);
         } catch (err) {
-          setIsExtractingSub(false);
-          setCodecError(
-            err instanceof Error
-              ? `Subtitle load failed: ${err.message}`
-              : "Could not extract subtitle track."
-          );
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return;
+          }
+          if (!controller.signal.aborted) {
+            setIsExtractingSub(false);
+            setCodecError(
+              err instanceof Error
+                ? `Subtitle load failed: ${err.message}`
+                : "Could not extract subtitle track."
+            );
+          }
           return;
+        } finally {
+          if (subAbortRef.current === controller) {
+            subAbortRef.current = null;
+          }
+          if (!controller.signal.aborted) {
+            setIsExtractingSub(false);
+          }
         }
-        setIsExtractingSub(false);
       }
 
       activeSubCuesRef.current = cues;
@@ -1378,6 +1407,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     // Load an external .srt / .vtt subtitle file
     const handleExternalSubtitleFile = async (file: File) => {
       setShowSubMenu(false);
+      handleCancelSubExtraction();
       try {
         const text = await file.text();
         const { parseSubtitles } = await import("@/lib/mediaTracks");
@@ -1823,9 +1853,26 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                             )}
                           </div>
 
+                          {isExtractingSub && (
+                            <div className="mb-1 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                              <span className="flex items-center gap-1.5">
+                                <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                                Extracting subtitles…
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleCancelSubExtraction}
+                                className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-white transition hover:bg-white/20"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => {
+                              handleCancelSubExtraction();
                               activeSubCuesRef.current = [];
                               setActiveSubKey("off");
                               setActiveCueText("");

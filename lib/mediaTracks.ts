@@ -649,23 +649,39 @@ export function parseSubtitles(rawText: string): SubtitleCue[] {
 export async function extractSubtitleTrack(
   file: File,
   subTrack: SubtitleTrackInfo,
-  timestampScale = 1_000_000
+  timestampScale = 1_000_000,
+  signal?: AbortSignal
 ): Promise<SubtitleCue[]> {
-  if (subTrack.mkvTrackNumber && subTrack.isTextSubtitle) {
+  if (!subTrack.isTextSubtitle) {
+    throw new Error(
+      "Image-based subtitle tracks (PGS / VobSub) are not supported."
+    );
+  }
+  if (signal?.aborted) {
+    throw new DOMException("Subtitle extraction aborted", "AbortError");
+  }
+  if (subTrack.mkvTrackNumber) {
     try {
       const { extractMkvSubtitles } = await import("@/lib/mkvParser");
       const cues = await extractMkvSubtitles(
         file,
         subTrack.mkvTrackNumber,
         subTrack.codec,
-        timestampScale
+        timestampScale,
+        signal
       );
       if (cues.length > 0) {
         return cues;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
+      }
       // Fall back to FFmpeg subtitle extraction
     }
+  }
+  if (signal?.aborted) {
+    throw new DOMException("Subtitle extraction aborted", "AbortError");
   }
   return extractEmbeddedSubtitle(file, subTrack.subIndex);
 }
