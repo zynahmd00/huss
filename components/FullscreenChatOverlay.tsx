@@ -173,6 +173,26 @@ export default function FullscreenChatOverlay({
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const replyingToRef = useRef<ReplyQuote | null>(replyingTo);
+  const lastTouchTimeRef = useRef<number>(0);
+
+  const handleTouchMarker = (e: React.TouchEvent | React.PointerEvent) => {
+    if ("pointerType" in e) {
+      if (e.pointerType === "touch") lastTouchTimeRef.current = Date.now();
+    } else {
+      lastTouchTimeRef.current = Date.now();
+    }
+  };
+
+  const handleMouseEnterUi = () => {
+    if (
+      Date.now() - lastTouchTimeRef.current < 800 ||
+      (typeof window !== "undefined" &&
+        window.matchMedia("(pointer: coarse)").matches)
+    ) {
+      return;
+    }
+    onPointerHoverChange?.(true);
+  };
 
   useEffect(() => {
     replyingToRef.current = replyingTo;
@@ -219,11 +239,17 @@ export default function FullscreenChatOverlay({
         }}
         onDoubleClick={stopAll}
         onMouseDown={stopAll}
-        onPointerDown={stopAll}
-        onTouchStart={stopAll}
+        onPointerDown={(e) => {
+          handleTouchMarker(e);
+          stopAll(e);
+        }}
+        onTouchStart={(e) => {
+          handleTouchMarker(e);
+          stopAll(e);
+        }}
         onKeyDown={stopAll}
         onKeyUp={stopAll}
-        onMouseEnter={() => onPointerHoverChange?.(true)}
+        onMouseEnter={handleMouseEnterUi}
         onMouseLeave={() => onPointerHoverChange?.(false)}
         aria-label="Open fullscreen chat"
         className={`absolute right-4 top-4 z-50 flex cursor-auto touch-manipulation items-center gap-2 rounded-full px-3 py-2 text-xs font-semibold text-white/95 transition-opacity duration-150 hover:scale-[1.03] active:scale-95 ${
@@ -250,11 +276,17 @@ export default function FullscreenChatOverlay({
         onClick={stopAll}
         onDoubleClick={stopAll}
         onMouseDown={stopAll}
-        onPointerDown={stopAll}
-        onTouchStart={stopAll}
+        onPointerDown={(e) => {
+          handleTouchMarker(e);
+          stopAll(e);
+        }}
+        onTouchStart={(e) => {
+          handleTouchMarker(e);
+          stopAll(e);
+        }}
         onKeyDown={stopAll}
         onKeyUp={stopAll}
-        onMouseEnter={() => onPointerHoverChange?.(true)}
+        onMouseEnter={handleMouseEnterUi}
         onMouseLeave={() => onPointerHoverChange?.(false)}
         className={`absolute bottom-3 right-3 top-3 z-50 flex w-[285px] max-w-[calc(100%-24px)] cursor-auto flex-col overflow-hidden rounded-3xl sm:w-[325px] ${LIQUID_GLASS_SURFACE}`}
       >

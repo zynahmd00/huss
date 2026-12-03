@@ -775,6 +775,7 @@ function TheaterContent({
   const isFullscreenChatOpenRef = useRef(false);
   const isPointerOverUiRef = useRef(false);
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastTouchTimeRef = useRef<number>(0);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null
   );
@@ -982,13 +983,18 @@ function TheaterContent({
   }, []);
 
   useEffect(() => {
+    const prevOpen = isFullscreenChatOpenRef.current;
     isFullscreenChatOpenRef.current = isFullscreenChatOpen;
     if (isFullscreenChatOpen) {
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-    } else if (isFullscreen) {
-      scheduleHideControls(isActivePlaying, 3000);
+    } else if (prevOpen && isFullscreen) {
+      isPointerOverUiRef.current = false;
+      queueMicrotask(() => {
+        setIsPointerOverUi(false);
+        resetControlsTimer();
+      });
     }
-  }, [isFullscreenChatOpen, isFullscreen, isActivePlaying, scheduleHideControls]);
+  }, [isFullscreenChatOpen, isFullscreen, resetControlsTimer]);
 
   const handleIncomingMessage = useCallback((msg: IncomingChatToast) => {
     const doc = document as Document & {
@@ -1107,6 +1113,9 @@ function TheaterContent({
       if (e && "pointerType" in e && e.pointerType === "touch") {
         return;
       }
+      if (Date.now() - lastTouchTimeRef.current < 800) {
+        return;
+      }
       if (e && isFullscreen) {
         const prev = lastMousePosRef.current;
         const dx = prev ? Math.abs(e.clientX - prev.x) : 999;
@@ -1124,6 +1133,7 @@ function TheaterContent({
   const handleStagePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType !== "touch") return;
+      lastTouchTimeRef.current = Date.now();
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
@@ -1146,6 +1156,7 @@ function TheaterContent({
   const handleStagePointerUp = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType !== "touch") return;
+      lastTouchTimeRef.current = Date.now();
       const start = touchStartRef.current;
       touchStartRef.current = null;
 
@@ -1171,6 +1182,8 @@ function TheaterContent({
             clearTimeout(hideTimerRef.current);
             hideTimerRef.current = null;
           }
+          isPointerOverUiRef.current = false;
+          setIsPointerOverUi(false);
           setControlsVisible(false);
         }
       }
@@ -2016,6 +2029,14 @@ function TheaterContent({
             {/* Cinema Stage Container */}
             <div
               ref={stageContainerRef}
+              onTouchStartCapture={() => {
+                lastTouchTimeRef.current = Date.now();
+              }}
+              onPointerDownCapture={(e) => {
+                if (e.pointerType === "touch") {
+                  lastTouchTimeRef.current = Date.now();
+                }
+              }}
               onPointerDown={handleStagePointerDown}
               onPointerUp={handleStagePointerUp}
               onPointerMove={handleStageActivity}
@@ -2137,15 +2158,28 @@ function TheaterContent({
                 setFullscreenUnreadCount(0);
                 setIsFullscreenChatOpen(true);
               }}
-              onClose={() => setIsFullscreenChatOpen(false)}
+              onClose={() => {
+                isPointerOverUiRef.current = false;
+                setIsPointerOverUi(false);
+                setIsFullscreenChatOpen(false);
+                resetControlsTimer();
+              }}
               onPointerHoverChange={(hovering) => {
+                if (
+                  hovering &&
+                  (Date.now() - lastTouchTimeRef.current < 800 ||
+                    (typeof window !== "undefined" &&
+                      window.matchMedia("(pointer: coarse)").matches))
+                ) {
+                  return;
+                }
                 isPointerOverUiRef.current = hovering;
                 setIsPointerOverUi(hovering);
                 if (hovering) {
                   if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
                   setControlsVisible(true);
                 } else if (isFullscreen) {
-                  scheduleHideControls(isActivePlaying, 3000);
+                  resetControlsTimer();
                 }
               }}
             />
@@ -2187,6 +2221,13 @@ function TheaterContent({
                   }
                 }}
                 onMouseEnter={() => {
+                  if (
+                    Date.now() - lastTouchTimeRef.current < 800 ||
+                    (typeof window !== "undefined" &&
+                      window.matchMedia("(pointer: coarse)").matches)
+                  ) {
+                    return;
+                  }
                   isPointerOverUiRef.current = true;
                   setIsPointerOverUi(true);
                   if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
