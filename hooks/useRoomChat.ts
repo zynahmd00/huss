@@ -124,20 +124,98 @@ function mergeChatMessages(
     .slice(-MAX_STORED_MESSAGES);
 }
 
+export function normalizeSeenBy(
+  seenInput: SeenReceipt[] | Record<string, SeenReceipt> | undefined,
+  msgSenderId?: string,
+  msgSenderName?: string
+): SeenReceipt[] {
+  if (!seenInput) return [];
+  const entries = Array.isArray(seenInput)
+    ? seenInput
+    : Object.values(seenInput);
+
+  const normalizedSenderName = msgSenderName?.trim().toLowerCase() ?? "";
+  const byId = new Map<string, SeenReceipt>();
+  const byName = new Map<string, SeenReceipt>();
+
+  for (const raw of entries) {
+    if (!raw?.id || !raw.lastSeenMessageId) continue;
+    const normName = (raw.name || "Guest").trim().toLowerCase();
+
+    if (msgSenderId && raw.id === msgSenderId) continue;
+    if (normalizedSenderName && normName === normalizedSenderName) continue;
+
+    const existing = byId.get(raw.id) ?? byName.get(normName);
+    if (!existing) {
+      const clean: SeenReceipt = {
+        ...raw,
+        name: raw.name?.trim() || "Guest",
+      };
+      byId.set(clean.id, clean);
+      byName.set(normName, clean);
+    } else {
+      const isNewer = (raw.seenAt ?? 0) >= (existing.seenAt ?? 0);
+      const merged: SeenReceipt = {
+        ...(isNewer ? raw : existing),
+        id: isNewer ? raw.id : existing.id,
+        name: (isNewer ? raw.name : existing.name)?.trim() || "Guest",
+        avatar:
+          (isNewer ? raw.avatar : existing.avatar) ||
+          existing.avatar ||
+          raw.avatar,
+        lastSeenMessageId: isNewer
+          ? raw.lastSeenMessageId
+          : existing.lastSeenMessageId,
+        seenAt: Math.max(raw.seenAt ?? 0, existing.seenAt ?? 0),
+      };
+      byId.delete(existing.id);
+      byId.set(merged.id, merged);
+      byName.set(normName, merged);
+    }
+  }
+
+  return Array.from(new Set(byId.values()));
+}
+
+function seenListToRecord(list: SeenReceipt[]): Record<string, SeenReceipt> {
+  const record: Record<string, SeenReceipt> = {};
+  for (const entry of list) {
+    record[entry.id] = entry;
+  }
+  return record;
+}
+
 function mergeSeenBy(
   existing: Record<string, SeenReceipt>,
   incoming?: Record<string, SeenReceipt>
 ): Record<string, SeenReceipt> {
-  if (!incoming) return existing;
-  const next = { ...existing };
-  for (const [id, receipt] of Object.entries(incoming)) {
-    if (!receipt?.lastSeenMessageId) continue;
-    const prev = next[id];
-    if (!prev || receipt.seenAt >= prev.seenAt) {
-      next[id] = receipt;
+  const combined = [
+    ...Object.values(existing),
+    ...(incoming ? Object.values(incoming) : []),
+  ];
+  return seenListToRecord(normalizeSeenBy(combined));
+}
+
+function getPersistentUserId(fallbackName: string): string {
+  if (typeof window !== "undefined") {
+    try {
+      const existing = localStorage.getItem("huss_user_id");
+      if (existing && existing.trim().length > 0) {
+        return existing.trim();
+      }
+      const created =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${fallbackName}-${Date.now()}`;
+      localStorage.setItem("huss_user_id", created);
+      return created;
+    } catch {
+      // Ignore storage errors
     }
   }
-  return next;
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${fallbackName}-${Date.now()}`;
 }
 
 export function applySingleUserReaction(
@@ -246,11 +324,7 @@ export function useRoomChat({
     statusRef.current = status;
   }, [status]);
 
-  const [clientId] = useState<string>(() =>
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `${username}-${Date.now()}`
-  );
+  const [clientId] = useState<string>(() => getPersistentUserId(username));
 
   // Persist messages + seenBy to localStorage after hydration
   useEffect(() => {
@@ -288,33 +362,46 @@ export function useRoomChat({
     });
   }, [roomId]);
 
-  // Broadcast debounced chat-seen receipt when visible
+  // Broadcast debounced chat-seen receipt when visible (only for other participants' messages)
   useEffect(() => {
+    const findLatestOtherMessage = () => {
+      const normalizedSelf = username.trim().toLowerCase();
+      for (let i = messagesRef.current.length - 1; i >= 0; i--) {
+        const m = messagesRef.current[i];
+        if (
+          m.senderId !== clientId &&
+          m.sender.trim().toLowerCase() !== normalizedSelf
+        ) {
+          return m;
+        }
+      }
+      return undefined;
+    };
+
     const sendSeenIfReady = () => {
       if (!isChatVisible || document.visibilityState !== "visible") return;
       if (status !== "connected" || !channelRef.current) return;
-      const latest = messagesRef.current[messagesRef.current.length - 1];
-      if (!latest || latest.id === lastSentSeenIdRef.current) return;
+      const latestOther = findLatestOtherMessage();
+      if (!latestOther || latestOther.id === lastSentSeenIdRef.current) return;
 
       if (seenDebounceRef.current) {
         clearTimeout(seenDebounceRef.current);
       }
       seenDebounceRef.current = setTimeout(() => {
-        const currentLatest =
-          messagesRef.current[messagesRef.current.length - 1];
+        const currentLatestOther = findLatestOtherMessage();
         if (
-          !currentLatest ||
-          currentLatest.id === lastSentSeenIdRef.current ||
+          !currentLatestOther ||
+          currentLatestOther.id === lastSentSeenIdRef.current ||
           !channelRef.current
         ) {
           return;
         }
-        lastSentSeenIdRef.current = currentLatest.id;
+        lastSentSeenIdRef.current = currentLatestOther.id;
         const payload: SeenPayload = {
           readerId: clientId,
           readerName: username,
           readerAvatar: avatar,
-          lastSeenMessageId: currentLatest.id,
+          lastSeenMessageId: currentLatestOther.id,
           seenAt: Date.now(),
         };
         void channelRef.current.send({
@@ -406,16 +493,17 @@ export function useRoomChat({
         if (!data?.readerId || !data.lastSeenMessageId) return;
         if (data.readerId === clientId) return;
 
-        setSeenBy((prev) => ({
-          ...prev,
-          [data.readerId]: {
-            id: data.readerId,
-            name: data.readerName || "Guest",
-            avatar: data.readerAvatar || "preset:cinema-cat",
-            lastSeenMessageId: data.lastSeenMessageId,
-            seenAt: data.seenAt || Date.now(),
-          },
-        }));
+        setSeenBy((prev) =>
+          mergeSeenBy(prev, {
+            [data.readerId]: {
+              id: data.readerId,
+              name: data.readerName || "Guest",
+              avatar: data.readerAvatar || "preset:cinema-cat",
+              lastSeenMessageId: data.lastSeenMessageId,
+              seenAt: data.seenAt || Date.now(),
+            },
+          })
+        );
       })
       .on("broadcast", { event: "chat-history-request" }, ({ payload }) => {
         const req = payload as { senderId?: string };
