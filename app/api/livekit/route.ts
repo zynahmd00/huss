@@ -1,35 +1,126 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { AccessToken } from "livekit-server-sdk";
+import { AccessToken, RoomServiceClient } from "livekit-server-sdk";
 
-export async function GET(req: NextRequest) {
-  const room = req.nextUrl.searchParams.get("room")?.trim();
-  const username = req.nextUrl.searchParams.get("username")?.trim();
-  const rawAvatar = req.nextUrl.searchParams.get("avatar")?.trim();
+const MAX_REQUESTS_PER_MINUTE = 12;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_ROOM_PARTICIPANTS = 5;
+
+const ipRequestLog = new Map<string, number[]>();
+
+function getClientIp(req: NextRequest): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  return realIp || "unknown";
+}
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  const recent = (ipRequestLog.get(ip) ?? []).filter((ts) => ts > cutoff);
+
+  if (recent.length >= MAX_REQUESTS_PER_MINUTE) {
+    ipRequestLog.set(ip, recent);
+    return true;
+  }
+
+  recent.push(now);
+  ipRequestLog.set(ip, recent);
+  return false;
+}
+
+function hashPin(pin: string, roomName: string, secret: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${roomName}:${secret}:${pin}`)
+    .digest("hex");
+}
+
+function toLiveKitHttpHost(wsUrl: string): string {
+  if (wsUrl.startsWith("wss://")) return `https://${wsUrl.slice(6)}`;
+  if (wsUrl.startsWith("ws://")) return `http://${wsUrl.slice(5)}`;
+  return wsUrl;
+}
+
+function parseRoomPinHash(metadata: string | undefined): string | null {
+  if (!metadata) return null;
+  try {
+    const parsed = JSON.parse(metadata) as { pinHash?: unknown };
+    return typeof parsed?.pinHash === "string" && parsed.pinHash.length > 0
+      ? parsed.pinHash
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const ip = getClientIp(req);
+  if (isRateLimited(ip)) {
+    return NextResponse.json(
+      {
+        error: "Too many requests. Please wait a minute and try again.",
+        code: "RATE_LIMITED",
+      },
+      { status: 429 }
+    );
+  }
+
+  let body: {
+    room?: unknown;
+    username?: unknown;
+    avatar?: unknown;
+    pin?: unknown;
+  };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const roomName = typeof body.room === "string" ? body.room.trim() : "";
+  const username =
+    typeof body.username === "string" ? body.username.trim() : "";
+  const rawAvatar =
+    typeof body.avatar === "string" ? body.avatar.trim() : undefined;
   const avatar =
     rawAvatar && rawAvatar.length <= 16000 ? rawAvatar : "preset:cinema-cat";
+  const pin = typeof body.pin === "string" ? body.pin.trim() : "";
 
-  if (!room) {
+  if (!roomName) {
     return NextResponse.json(
-      { error: 'Missing "room" query parameter' },
+      { error: 'Missing "room" parameter' },
       { status: 400 }
     );
   }
 
   if (!username) {
     return NextResponse.json(
-      { error: 'Missing "username" query parameter' },
+      { error: 'Missing "username" parameter' },
+      { status: 400 }
+    );
+  }
+
+  if (pin && !/^\d{4}$/.test(pin)) {
+    return NextResponse.json(
+      { error: "PIN must be exactly 4 digits.", code: "INVALID_PIN" },
       { status: 400 }
     );
   }
 
   const apiKey = process.env.LIVEKIT_API_KEY;
   const apiSecret = process.env.LIVEKIT_API_SECRET;
-  const wsUrl = process.env.NEXT_PUBLIC_LIVEKIT_URL;
+  const rawLivekitUrl =
+    process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL;
 
   if (
     !apiKey ||
     !apiSecret ||
-    !wsUrl ||
+    !rawLivekitUrl ||
     apiKey === "your_livekit_api_key" ||
     apiSecret === "your_livekit_api_secret"
   ) {
@@ -43,15 +134,86 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const livekitHost = toLiveKitHttpHost(rawLivekitUrl);
+    const roomService = new RoomServiceClient(livekitHost, apiKey, apiSecret);
+
+    const validateExistingRoom = (existingRoom: {
+      numParticipants: number;
+      metadata?: string;
+    }): { errorResponse?: NextResponse; hasPin: boolean } => {
+      if (existingRoom.numParticipants >= MAX_ROOM_PARTICIPANTS) {
+        return {
+          hasPin: false,
+          errorResponse: NextResponse.json(
+            {
+              error: "This room is full (max 5 people).",
+              code: "ROOM_FULL",
+            },
+            { status: 403 }
+          ),
+        };
+      }
+
+      const storedPinHash = parseRoomPinHash(existingRoom.metadata);
+      if (storedPinHash) {
+        if (!pin || hashPin(pin, roomName, apiSecret) !== storedPinHash) {
+          return {
+            hasPin: true,
+            errorResponse: NextResponse.json(
+              {
+                error: pin
+                  ? "Incorrect 4-digit PIN."
+                  : "This room requires a 4-digit PIN.",
+                code: "PIN_REQUIRED",
+              },
+              { status: 401 }
+            ),
+          };
+        }
+        return { hasPin: true };
+      }
+
+      return { hasPin: false };
+    };
+
+    let existingRoomHasPin = false;
+    const existingRooms = await roomService.listRooms([roomName]);
+
+    if (existingRooms.length > 0) {
+      const check = validateExistingRoom(existingRooms[0]);
+      if (check.errorResponse) return check.errorResponse;
+      existingRoomHasPin = check.hasPin;
+    } else {
+      try {
+        await roomService.createRoom({
+          name: roomName,
+          maxParticipants: MAX_ROOM_PARTICIPANTS,
+          emptyTimeout: 300,
+          metadata: pin
+            ? JSON.stringify({ pinHash: hashPin(pin, roomName, apiSecret) })
+            : "",
+        });
+      } catch (createErr) {
+        const retryRooms = await roomService.listRooms([roomName]);
+        if (retryRooms.length > 0) {
+          const check = validateExistingRoom(retryRooms[0]);
+          if (check.errorResponse) return check.errorResponse;
+          existingRoomHasPin = check.hasPin;
+        } else {
+          throw createErr;
+        }
+      }
+    }
+
     const at = new AccessToken(apiKey, apiSecret, {
       identity: `${username}-${crypto.randomUUID().slice(0, 6)}`,
       name: username,
       metadata: JSON.stringify({ avatar, displayName: username }),
-      ttl: "6h",
+      ttl: "4h",
     });
 
     at.addGrant({
-      room,
+      room: roomName,
       roomJoin: true,
       canPublish: true,
       canSubscribe: true,
@@ -62,7 +224,10 @@ export async function GET(req: NextRequest) {
     const token = await at.toJwt();
 
     return NextResponse.json(
-      { token },
+      {
+        token,
+        isLocked: Boolean(pin || existingRoomHasPin),
+      },
       {
         headers: {
           "Cache-Control": "no-store",

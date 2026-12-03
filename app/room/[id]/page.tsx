@@ -33,6 +33,7 @@ import {
 } from "livekit-client";
 import {
   AlertTriangle,
+  ArrowLeft,
   AudioLines,
   Check,
   ChevronDown,
@@ -40,6 +41,7 @@ import {
   Copy,
   FileVideo,
   Film,
+  Lock,
   Maximize2,
   MessageSquare,
   Mic,
@@ -62,6 +64,7 @@ import {
   VideoOff,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from "lucide-react";
 import SyncedPlayer, {
@@ -100,11 +103,14 @@ interface TheaterContentProps {
   profile: UserProfile;
   onUpdateProfile: (next: UserProfile) => void;
   isHost: boolean;
+  isLocked?: boolean;
+  roomPin?: string | null;
   hasLiveKit: boolean;
   liveKitError: string | null;
   onDismissLiveKitError: () => void;
   onlineCount: number;
   onOnlineCountChange: (count: number) => void;
+  onIdleDisconnect: () => void;
   onLeave: () => void;
 }
 
@@ -663,11 +669,14 @@ function TheaterContent({
   profile,
   onUpdateProfile,
   isHost,
+  isLocked = false,
+  roomPin = null,
   hasLiveKit,
   liveKitError,
   onDismissLiveKitError,
   onlineCount,
   onOnlineCountChange,
+  onIdleDisconnect,
   onLeave,
 }: TheaterContentProps) {
   const maybeRoom = useMaybeRoomContext();
@@ -863,6 +872,65 @@ function TheaterContent({
     onIncomingMessage: handleIncomingMessage,
   });
 
+  const [showIdleWarning, setShowIdleWarning] = useState(false);
+  const lastActivityRef = useRef<number>(0);
+  const isActivePlayingRef = useRef(isActivePlaying);
+  const onIdleDisconnectRef = useRef(onIdleDisconnect);
+
+  useEffect(() => {
+    lastActivityRef.current = Date.now();
+  }, []);
+
+  useEffect(() => {
+    isActivePlayingRef.current = isActivePlaying;
+    if (isActivePlaying) {
+      lastActivityRef.current = Date.now();
+      queueMicrotask(() => setShowIdleWarning(false));
+    }
+  }, [isActivePlaying]);
+
+  useEffect(() => {
+    onIdleDisconnectRef.current = onIdleDisconnect;
+  }, [onIdleDisconnect]);
+
+  useEffect(() => {
+    lastActivityRef.current = Date.now();
+    queueMicrotask(() => setShowIdleWarning(false));
+  }, [chat.messages.length]);
+
+  useEffect(() => {
+    if (!hasLiveKit) return;
+
+    const markActive = () => {
+      if (document.visibilityState !== "visible") return;
+      lastActivityRef.current = Date.now();
+      setShowIdleWarning((prev) => (prev ? false : prev));
+    };
+
+    window.addEventListener("pointerdown", markActive, { passive: true });
+    window.addEventListener("keydown", markActive);
+
+    const interval = setInterval(() => {
+      if (isActivePlayingRef.current) {
+        lastActivityRef.current = Date.now();
+        setShowIdleWarning((prev) => (prev ? false : prev));
+        return;
+      }
+      const idleMs = Date.now() - lastActivityRef.current;
+      if (idleMs >= 15 * 60 * 1000) {
+        onIdleDisconnectRef.current();
+      } else if (idleMs >= 13 * 60 * 1000) {
+        setShowIdleWarning(true);
+      }
+    }, 30_000);
+
+    return () => {
+      window.removeEventListener("pointerdown", markActive);
+      window.removeEventListener("keydown", markActive);
+      clearInterval(interval);
+    };
+  }, [hasLiveKit]);
+
   const triggerSkipFeedback = useCallback((side: "left" | "right") => {
     if (skipTimerRef.current) clearTimeout(skipTimerRef.current);
     setSkipFeedback(side);
@@ -995,7 +1063,9 @@ function TheaterContent({
   const handleCopyInvite = async () => {
     try {
       const inviteUrl = `${window.location.origin}/room/${roomId}`;
-      await navigator.clipboard.writeText(inviteUrl);
+      const textToCopy =
+        isLocked && roomPin ? `${inviteUrl}\nPIN: ${roomPin}` : inviteUrl;
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -1363,7 +1433,11 @@ function TheaterContent({
               </>
             ) : (
               <>
-                <Copy className="h-3.5 w-3.5" />
+                {isLocked && roomPin ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 <span>Invite</span>
               </>
             )}
@@ -1399,7 +1473,11 @@ function TheaterContent({
               </>
             ) : (
               <>
-                <Copy className="h-3.5 w-3.5" />
+                {isLocked && roomPin ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 <span>Invite</span>
               </>
             )}
@@ -1511,6 +1589,37 @@ function TheaterContent({
               >
                 <X className="h-3.5 w-3.5" />
               </button>
+            </div>
+          )}
+
+          {showIdleWarning && (
+            <div className="mb-0 flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/15 px-4 py-1.5 text-xs text-amber-100 lg:mb-2 lg:rounded-xl lg:border">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  Idle for 13m — disconnecting in 2m to save room bandwidth
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    lastActivityRef.current = Date.now();
+                    setShowIdleWarning(false);
+                  }}
+                  className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                >
+                  Stay Connected
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowIdleWarning(false)}
+                  aria-label="Dismiss idle warning"
+                  className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -2133,41 +2242,118 @@ function RoomPageInner() {
   const needsNameModal = mounted && !displayName;
 
   const [token, setToken] = useState<string | null>(null);
+  const [isLocked, setIsLocked] = useState(false);
+  const [roomPin, setRoomPin] = useState<string | null>(null);
+  const [pinRequired, setPinRequired] = useState(false);
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [blockedError, setBlockedError] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
+  const [isIdleDisconnected, setIsIdleDisconnected] = useState(false);
+  const [tokenAttempt, setTokenAttempt] = useState(0);
   const [liveKitError, setLiveKitError] = useState<string | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
   const [onlineCount, setOnlineCount] = useState(1);
 
   const livekitUrl = process.env.NEXT_PUBLIC_LIVEKIT_URL;
-  const tokenFetchedForRef = useRef<string | null>(null);
+  const tokenFetchedKeyRef = useRef<string | null>(null);
+  const idleDisconnectingRef = useRef(false);
 
   useEffect(() => {
     queueMicrotask(() => {
       const stored = loadStoredProfile();
       setProfile(stored);
+      if (roomId) {
+        try {
+          const savedPin = sessionStorage.getItem(`huss_pin_${roomId}`);
+          if (savedPin && /^\d{4}$/.test(savedPin)) {
+            setRoomPin(savedPin);
+          }
+        } catch {
+          // Ignore sessionStorage errors
+        }
+      }
       setMounted(true);
     });
-  }, []);
+  }, [roomId]);
 
   useEffect(() => {
-    if (!displayName || !roomId) return;
-    if (tokenFetchedForRef.current === roomId) return;
-    tokenFetchedForRef.current = roomId;
+    if (!mounted || !displayName || !roomId) return;
+    const fetchKey = `${roomId}:${tokenAttempt}`;
+    if (tokenFetchedKeyRef.current === fetchKey) return;
+    tokenFetchedKeyRef.current = fetchKey;
 
     let cancelled = false;
     const fetchToken = async () => {
       setIsConnecting(true);
       setLiveKitError(null);
+      setBlockedError(null);
+
+      let pinToSend: string | null = roomPin;
+      if (!pinToSend) {
+        try {
+          const saved = sessionStorage.getItem(`huss_pin_${roomId}`);
+          if (saved && /^\d{4}$/.test(saved)) {
+            pinToSend = saved;
+          }
+        } catch {
+          // Ignore sessionStorage errors
+        }
+      }
+
       try {
-        const res = await fetch(
-          `/api/livekit?room=${encodeURIComponent(
-            roomId
-          )}&username=${encodeURIComponent(
-            displayName
-          )}&avatar=${encodeURIComponent(profile.avatar)}`
-        );
-        const data = (await res.json()) as { token?: string; error?: string };
+        const res = await fetch("/api/livekit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            room: roomId,
+            username: displayName,
+            avatar: profile.avatar,
+            ...(pinToSend ? { pin: pinToSend } : {}),
+          }),
+        });
+        const data = (await res.json()) as {
+          token?: string;
+          isLocked?: boolean;
+          error?: string;
+          code?: string;
+        };
 
         if (cancelled) return;
+
+        if (res.status === 401 && data.code === "PIN_REQUIRED") {
+          try {
+            sessionStorage.removeItem(`huss_pin_${roomId}`);
+          } catch {
+            // Ignore sessionStorage errors
+          }
+          setRoomPin(null);
+          setToken(null);
+          setPinRequired(true);
+          setPinError(
+            pinToSend ? data.error ?? "Incorrect 4-digit PIN." : null
+          );
+          return;
+        }
+
+        if (
+          (res.status === 403 && data.code === "ROOM_FULL") ||
+          res.status === 429
+        ) {
+          setToken(null);
+          setPinRequired(false);
+          setBlockedError({
+            code: data.code ?? "BLOCKED",
+            message:
+              data.error ??
+              (res.status === 429
+                ? "Too many requests. Please wait a minute and try again."
+                : "This room is full (max 5 people)."),
+          });
+          return;
+        }
 
         if (!res.ok || !data.token) {
           setLiveKitError(
@@ -2175,6 +2361,19 @@ function RoomPageInner() {
           );
           setToken(null);
         } else {
+          setPinRequired(false);
+          setPinError(null);
+          setIsLocked(Boolean(data.isLocked));
+          if (pinToSend) {
+            setRoomPin(pinToSend);
+            try {
+              sessionStorage.setItem(`huss_pin_${roomId}`, pinToSend);
+            } catch {
+              // Ignore sessionStorage errors
+            }
+          }
+          idleDisconnectingRef.current = false;
+          setIsIdleDisconnected(false);
           setToken(data.token);
         }
       } catch {
@@ -2192,7 +2391,36 @@ function RoomPageInner() {
     return () => {
       cancelled = true;
     };
-  }, [displayName, profile.avatar, roomId]);
+  }, [mounted, displayName, profile.avatar, roomId, roomPin, tokenAttempt]);
+
+  const handleUnlockRoom = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = pinInput.trim();
+    if (!/^\d{4}$/.test(cleaned)) {
+      setPinError("Enter the 4-digit room PIN.");
+      return;
+    }
+    setPinError(null);
+    setRoomPin(cleaned);
+    try {
+      sessionStorage.setItem(`huss_pin_${roomId}`, cleaned);
+    } catch {
+      // Ignore sessionStorage errors
+    }
+    setTokenAttempt((n) => n + 1);
+  };
+
+  const handleIdleDisconnect = useCallback(() => {
+    idleDisconnectingRef.current = true;
+    setIsIdleDisconnected(true);
+  }, []);
+
+  const handleReconnect = useCallback(() => {
+    idleDisconnectingRef.current = false;
+    setIsIdleDisconnected(false);
+    setToken(null);
+    setTokenAttempt((n) => n + 1);
+  }, []);
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2267,6 +2495,118 @@ function RoomPageInner() {
     );
   }
 
+  if (blockedError) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 text-zinc-100">
+        <div className="w-full max-w-sm rounded-3xl border border-white/[0.08] bg-[#121317] p-6 text-center shadow-[0_0_80px_-20px_rgba(245,158,11,0.2)]">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-red-500/30 bg-red-500/10 text-red-400">
+            <AlertTriangle className="h-6 w-6" />
+          </div>
+          <h1 className="font-heading text-lg font-semibold text-white">
+            {blockedError.code === "ROOM_FULL"
+              ? "Room is Full"
+              : "Too Many Requests"}
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+            {blockedError.message}
+          </p>
+          <button
+            type="button"
+            onClick={handleLeave}
+            className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-amber-400"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Home
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (pinRequired) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 text-zinc-100">
+        <div className="w-full max-w-sm rounded-3xl border border-white/[0.08] bg-[#121317] p-6 shadow-[0_0_80px_-20px_rgba(245,158,11,0.2)]">
+          <div className="mb-4">
+            <div className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-amber-500/30 bg-amber-500/15 text-amber-400">
+              <Lock className="h-5 w-5" />
+            </div>
+            <h1 className="font-heading text-lg font-semibold text-white">
+              Locked Room{" "}
+              <span className="font-mono text-amber-400">{roomId}</span>
+            </h1>
+            <p className="mt-1 text-xs text-zinc-400">
+              Enter the 4-digit PIN to join this watch party.
+            </p>
+          </div>
+
+          <form onSubmit={handleUnlockRoom} className="space-y-4">
+            <input
+              type="tel"
+              inputMode="numeric"
+              autoFocus
+              maxLength={4}
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value.replace(/\D/g, "").slice(0, 4));
+                if (pinError) setPinError(null);
+              }}
+              placeholder="••••"
+              className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 text-center font-mono text-lg tracking-[0.5em] text-white placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
+            />
+            {pinError && (
+              <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                {pinError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={pinInput.length !== 4 || isConnecting}
+              className="w-full rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isConnecting ? "Unlocking..." : "Unlock Room"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (isIdleDisconnected) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 text-zinc-100">
+        <div className="w-full max-w-sm rounded-3xl border border-white/[0.08] bg-[#121317] p-6 text-center shadow-[0_0_80px_-20px_rgba(245,158,11,0.2)]">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/30 bg-amber-500/15 text-amber-400">
+            <WifiOff className="h-6 w-6" />
+          </div>
+          <h1 className="font-heading text-lg font-semibold text-white">
+            Disconnected due to inactivity
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+            You were idle for 15 minutes, so we paused your media connection to
+            save room bandwidth.
+          </p>
+          <div className="mt-6 flex flex-col gap-2.5">
+            <button
+              type="button"
+              onClick={handleReconnect}
+              className="w-full rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] transition hover:bg-amber-400"
+            >
+              Reconnect
+            </button>
+            <button
+              type="button"
+              onClick={handleLeave}
+              className="w-full rounded-xl border border-white/10 bg-[#1A1B21] px-4 py-2.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
+            >
+              Back to Home
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (isConnecting && !token && !liveKitError) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#09090B] text-zinc-300">
@@ -2294,7 +2634,10 @@ function RoomPageInner() {
         audio={false}
         video={false}
         data-lk-theme="default"
-        onDisconnected={handleLeave}
+        onDisconnected={() => {
+          if (idleDisconnectingRef.current) return;
+          handleLeave();
+        }}
         onError={(err) => {
           const msg = err.message.toLowerCase();
           if (
@@ -2335,11 +2678,14 @@ function RoomPageInner() {
           profile={profile}
           onUpdateProfile={handleUpdateProfile}
           isHost={isHost}
+          isLocked={isLocked}
+          roomPin={roomPin}
           hasLiveKit={true}
           liveKitError={liveKitError}
           onDismissLiveKitError={() => setLiveKitError(null)}
           onlineCount={onlineCount}
           onOnlineCountChange={setOnlineCount}
+          onIdleDisconnect={handleIdleDisconnect}
           onLeave={handleLeave}
         />
       </LiveKitRoom>
@@ -2353,6 +2699,8 @@ function RoomPageInner() {
         profile={profile}
         onUpdateProfile={handleUpdateProfile}
         isHost={isHost}
+        isLocked={isLocked}
+        roomPin={roomPin}
         hasLiveKit={false}
         liveKitError={
           liveKitError ??
@@ -2361,6 +2709,7 @@ function RoomPageInner() {
         onDismissLiveKitError={() => setLiveKitError(null)}
         onlineCount={onlineCount}
         onOnlineCountChange={setOnlineCount}
+        onIdleDisconnect={handleIdleDisconnect}
         onLeave={handleLeave}
       />
     </div>

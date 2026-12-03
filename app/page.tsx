@@ -6,6 +6,7 @@ import {
   ArrowRight,
   FileVideo,
   Film,
+  Lock,
   MonitorPlay,
   Pencil,
   Plus,
@@ -46,6 +47,8 @@ export default function LobbyPage() {
   });
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [roomCode, setRoomCode] = useState("");
+  const [showPinInput, setShowPinInput] = useState(false);
+  const [roomPin, setRoomPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isNavigating, setIsNavigating] = useState(false);
 
@@ -64,11 +67,24 @@ export default function LobbyPage() {
       return;
     }
 
+    const trimmedPin = showPinInput ? roomPin.trim() : "";
+    if (trimmedPin && !/^\d{4}$/.test(trimmedPin)) {
+      setError("Room PIN must be exactly 4 digits (or leave it empty).");
+      return;
+    }
+
     setError(null);
     setIsNavigating(true);
     saveStoredProfile({ ...profile, displayName: trimmedName });
 
     const newRoomId = generateRoomId(6);
+    if (trimmedPin) {
+      try {
+        sessionStorage.setItem(`huss_pin_${newRoomId}`, trimmedPin);
+      } catch {
+        // Ignore sessionStorage errors
+      }
+    }
     router.push(`/room/${newRoomId}?host=1`);
   };
 
@@ -180,12 +196,56 @@ export default function LobbyPage() {
             </div>
           )}
 
+          {/* Optional 4-Digit Room PIN Toggle */}
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={() => {
+                setShowPinInput((prev) => {
+                  const next = !prev;
+                  if (!next) setRoomPin("");
+                  return next;
+                });
+                if (error) setError(null);
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 transition hover:text-amber-400"
+            >
+              <Lock className="h-3.5 w-3.5 text-amber-500/80" />
+              <span>
+                {showPinInput
+                  ? "Remove 4-digit PIN"
+                  : "Add 4-digit PIN (optional)"}
+              </span>
+            </button>
+
+            {showPinInput && (
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={roomPin}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, "").slice(0, 4);
+                    setRoomPin(digits);
+                    if (error) setError(null);
+                  }}
+                  placeholder="e.g. 2580"
+                  className="w-36 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-3.5 py-2 font-mono text-sm tracking-[0.3em] text-white placeholder:font-sans placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
+                />
+                <span className="text-[11px] text-zinc-500">
+                  Guests will need this PIN to join
+                </span>
+              </div>
+            )}
+          </div>
+
           {/* Create Watch Room (Marquee Amber CTA) */}
           <button
             type="button"
             onClick={handleCreateRoom}
             disabled={isNavigating}
-            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] shadow-[0_0_24px_-4px_rgba(245,158,11,0.45)] transition hover:bg-amber-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-sm font-semibold text-[#09090B] shadow-[0_0_24px_-4px_rgba(245,158,11,0.45)] transition hover:bg-amber-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
           >
             <Plus className="h-4 w-4 stroke-[2.5]" />
             Create Watch Room
