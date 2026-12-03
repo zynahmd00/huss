@@ -46,15 +46,28 @@ function toLiveKitHttpHost(wsUrl: string): string {
   return wsUrl;
 }
 
-function parseRoomPinHash(metadata: string | undefined): string | null {
-  if (!metadata) return null;
+function parseRoomMetadata(metadata: string | undefined): {
+  pinHash: string | null;
+  hostUserId: string | null;
+} {
+  if (!metadata) return { pinHash: null, hostUserId: null };
   try {
-    const parsed = JSON.parse(metadata) as { pinHash?: unknown };
-    return typeof parsed?.pinHash === "string" && parsed.pinHash.length > 0
-      ? parsed.pinHash
-      : null;
+    const parsed = JSON.parse(metadata) as {
+      pinHash?: unknown;
+      hostUserId?: unknown;
+    };
+    return {
+      pinHash:
+        typeof parsed?.pinHash === "string" && parsed.pinHash.length > 0
+          ? parsed.pinHash
+          : null,
+      hostUserId:
+        typeof parsed?.hostUserId === "string" && parsed.hostUserId.length > 0
+          ? parsed.hostUserId
+          : null,
+    };
   } catch {
-    return null;
+    return { pinHash: null, hostUserId: null };
   }
 }
 
@@ -111,10 +124,11 @@ export async function GET(req: NextRequest) {
     }
 
     const room = existingRooms[0];
+    const meta = parseRoomMetadata(room.metadata);
     return NextResponse.json(
       {
         exists: true,
-        isLocked: Boolean(parseRoomPinHash(room.metadata)),
+        isLocked: Boolean(meta.pinHash),
         isFull: room.numParticipants >= MAX_ROOM_PARTICIPANTS,
       },
       { headers: { "Cache-Control": "no-store" } }
@@ -145,6 +159,7 @@ export async function POST(req: NextRequest) {
     username?: unknown;
     avatar?: unknown;
     pin?: unknown;
+    userId?: unknown;
   };
   try {
     body = (await req.json()) as typeof body;
@@ -162,6 +177,7 @@ export async function POST(req: NextRequest) {
   const avatar =
     rawAvatar && rawAvatar.length <= 16000 ? rawAvatar : "preset:cinema-cat";
   const pin = typeof body.pin === "string" ? body.pin.trim() : "";
+  const userId = typeof body.userId === "string" ? body.userId.trim() : "";
 
   if (!roomName) {
     return NextResponse.json(
@@ -212,10 +228,11 @@ export async function POST(req: NextRequest) {
     const validateExistingRoom = (existingRoom: {
       numParticipants: number;
       metadata?: string;
-    }): { errorResponse?: NextResponse; hasPin: boolean } => {
+    }): { errorResponse?: NextResponse; hasPin: boolean; isHost: boolean } => {
       if (existingRoom.numParticipants >= MAX_ROOM_PARTICIPANTS) {
         return {
           hasPin: false,
+          isHost: false,
           errorResponse: NextResponse.json(
             {
               error: "This room is full (max 5 people).",
@@ -226,11 +243,16 @@ export async function POST(req: NextRequest) {
         };
       }
 
-      const storedPinHash = parseRoomPinHash(existingRoom.metadata);
-      if (storedPinHash) {
-        if (!pin || hashPin(pin, roomName, apiSecret) !== storedPinHash) {
+      const meta = parseRoomMetadata(existingRoom.metadata);
+      const isHost = Boolean(
+        meta.hostUserId && userId && meta.hostUserId === userId
+      );
+
+      if (meta.pinHash) {
+        if (!pin || hashPin(pin, roomName, apiSecret) !== meta.pinHash) {
           return {
             hasPin: true,
+            isHost,
             errorResponse: NextResponse.json(
               {
                 error: pin
@@ -242,35 +264,43 @@ export async function POST(req: NextRequest) {
             ),
           };
         }
-        return { hasPin: true };
+        return { hasPin: true, isHost };
       }
 
-      return { hasPin: false };
+      return { hasPin: false, isHost };
     };
 
     let existingRoomHasPin = false;
+    let isHost = false;
     const existingRooms = await roomService.listRooms([roomName]);
 
     if (existingRooms.length > 0) {
       const check = validateExistingRoom(existingRooms[0]);
       if (check.errorResponse) return check.errorResponse;
       existingRoomHasPin = check.hasPin;
+      isHost = check.isHost;
     } else {
+      const metaObj: { pinHash?: string; hostUserId?: string } = {};
+      if (userId) metaObj.hostUserId = userId;
+      if (pin) metaObj.pinHash = hashPin(pin, roomName, apiSecret);
+      const roomMetadata =
+        Object.keys(metaObj).length > 0 ? JSON.stringify(metaObj) : "";
+
       try {
         await roomService.createRoom({
           name: roomName,
           maxParticipants: MAX_ROOM_PARTICIPANTS,
           emptyTimeout: 300,
-          metadata: pin
-            ? JSON.stringify({ pinHash: hashPin(pin, roomName, apiSecret) })
-            : "",
+          metadata: roomMetadata,
         });
+        isHost = Boolean(userId);
       } catch (createErr) {
         const retryRooms = await roomService.listRooms([roomName]);
         if (retryRooms.length > 0) {
           const check = validateExistingRoom(retryRooms[0]);
           if (check.errorResponse) return check.errorResponse;
           existingRoomHasPin = check.hasPin;
+          isHost = check.isHost;
         } else {
           throw createErr;
         }
@@ -280,7 +310,7 @@ export async function POST(req: NextRequest) {
     const at = new AccessToken(apiKey, apiSecret, {
       identity: `${username}-${crypto.randomUUID().slice(0, 6)}`,
       name: username,
-      metadata: JSON.stringify({ avatar, displayName: username }),
+      metadata: JSON.stringify({ avatar, displayName: username, isHost }),
       ttl: "4h",
     });
 
@@ -299,6 +329,7 @@ export async function POST(req: NextRequest) {
       {
         token,
         isLocked: Boolean(pin || existingRoomHasPin),
+        isHost,
       },
       {
         headers: {

@@ -8,7 +8,9 @@ import {
   useState,
 } from "react";
 import Link from "next/link";
-import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
+import type { RealtimeChannel } from "@supabase/supabase-js";
+import { getSupabaseClient } from "@/lib/supabase";
 import {
   LiveKitRoom,
   RoomAudioRenderer,
@@ -183,17 +185,20 @@ function ScreenShareStage({
 function parseParticipantMetadata(metadata?: string): {
   avatar?: string;
   displayName?: string;
+  isHost?: boolean;
 } {
   if (!metadata) return {};
   try {
     const parsed = JSON.parse(metadata) as {
       avatar?: unknown;
       displayName?: unknown;
+      isHost?: unknown;
     };
     return {
       avatar: typeof parsed.avatar === "string" ? parsed.avatar : undefined,
       displayName:
         typeof parsed.displayName === "string" ? parsed.displayName : undefined,
+      isHost: parsed.isHost === true,
     };
   } catch {
     return {};
@@ -250,9 +255,14 @@ function ParticipantAvatarTile({
             <Pencil className="h-3 w-3" />
           </button>
         )}
-        <span className="absolute bottom-1.5 left-1.5 max-w-[75%] truncate rounded-md bg-[#09090B]/75 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 backdrop-blur">
-          {displayName}
-        </span>
+        <div className="absolute bottom-1.5 left-1.5 flex max-w-[75%] items-center gap-1 rounded-md bg-[#09090B]/75 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 backdrop-blur">
+          <span className="truncate">{displayName}</span>
+          {meta.isHost && (
+            <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-amber-300">
+              Host
+            </span>
+          )}
+        </div>
       </div>
     );
   }
@@ -298,9 +308,16 @@ function ParticipantAvatarTile({
         </span>
       )}
 
-      <span className="max-w-full truncate text-center text-[11px] font-medium text-zinc-300">
-        {displayName}
-      </span>
+      <div className="flex max-w-full items-center justify-center gap-1">
+        <span className="truncate text-center text-[11px] font-medium text-zinc-300">
+          {displayName}
+        </span>
+        {meta.isHost && (
+          <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-amber-300">
+            Host
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -426,10 +443,12 @@ function formatMediaError(err: unknown, deviceLabel: string): string {
 }
 
 function MediaControlBar({
+  isHost,
   onLeave,
   isTheaterMode,
   onToggleTheaterMode,
 }: {
+  isHost: boolean;
   onLeave: () => void;
   isTheaterMode: boolean;
   onToggleTheaterMode: () => void;
@@ -526,7 +545,11 @@ function MediaControlBar({
         </div>
       )}
 
-      <div className="grid grid-cols-4 gap-2 px-3 py-1.5 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-2 lg:p-0">
+      <div
+        className={`grid gap-2 px-3 py-1.5 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-2 lg:p-0 ${
+          isHost ? "grid-cols-4" : "grid-cols-3"
+        }`}
+      >
         <button
           type="button"
           onClick={() => void toggleMic()}
@@ -569,26 +592,30 @@ function MediaControlBar({
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => void toggleScreenShare()}
-          disabled={pendingAction === "screen"}
-          aria-label={isScreenShareEnabled ? "Stop screen share" : "Share screen"}
-          className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
-            isScreenShareEnabled
-              ? "border-amber-500/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-              : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
-          }`}
-        >
-          {isScreenShareEnabled ? (
-            <MonitorOff className="h-4 w-4 text-amber-400" />
-          ) : (
-            <MonitorUp className="h-4 w-4 text-zinc-400" />
-          )}
-          <span className="hidden lg:inline">
-            {isScreenShareEnabled ? "Stop Share" : "Share Screen"}
-          </span>
-        </button>
+        {isHost && (
+          <button
+            type="button"
+            onClick={() => void toggleScreenShare()}
+            disabled={pendingAction === "screen"}
+            aria-label={
+              isScreenShareEnabled ? "Stop screen share" : "Share screen"
+            }
+            className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+              isScreenShareEnabled
+                ? "border-amber-500/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
+            }`}
+          >
+            {isScreenShareEnabled ? (
+              <MonitorOff className="h-4 w-4 text-amber-400" />
+            ) : (
+              <MonitorUp className="h-4 w-4 text-zinc-400" />
+            )}
+            <span className="hidden lg:inline">
+              {isScreenShareEnabled ? "Stop Share" : "Share Screen"}
+            </span>
+          </button>
+        )}
 
         {isTheaterMode && (
           <button
@@ -724,7 +751,68 @@ function TheaterContent({
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFullscreenChatOpenRef = useRef(false);
   const stageModeRef = useRef<StageMode>(stageMode);
+  const stageChannelRef = useRef<RealtimeChannel | null>(null);
+  const isHostRef = useRef(isHost);
   const prevScreenActiveRef = useRef(false);
+
+  useEffect(() => {
+    isHostRef.current = isHost;
+  }, [isHost]);
+
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    const channel = supabase.channel(`stage-${roomId}`, {
+      config: { broadcast: { self: false } },
+    });
+
+    channel
+      .on("broadcast", { event: "stage-mode" }, ({ payload }) => {
+        const mode = (payload as { mode?: StageMode })?.mode;
+        if (mode === "link" || mode === "screen" || mode === "file") {
+          setStageMode(mode);
+        }
+      })
+      .on("broadcast", { event: "stage-mode-request" }, () => {
+        if (!isHostRef.current) return;
+        void channel.send({
+          type: "broadcast",
+          event: "stage-mode",
+          payload: { mode: stageModeRef.current },
+        });
+      })
+      .subscribe((subStatus) => {
+        if (subStatus === "SUBSCRIBED" && !isHostRef.current) {
+          void channel.send({
+            type: "broadcast",
+            event: "stage-mode-request",
+            payload: {},
+          });
+        }
+      });
+
+    stageChannelRef.current = channel;
+    return () => {
+      stageChannelRef.current = null;
+      void supabase.removeChannel(channel);
+    };
+  }, [roomId]);
+
+  const handleSelectStageMode = useCallback(
+    (mode: StageMode) => {
+      if (!isHostRef.current) return;
+      setStageMode(mode);
+      if (stageChannelRef.current) {
+        void stageChannelRef.current.send({
+          type: "broadcast",
+          event: "stage-mode",
+          payload: { mode },
+        });
+      }
+    },
+    []
+  );
   const lastHandledLocalFileSidRef = useRef<string | null>(null);
   const linkTimeRef = useRef(linkTime);
   const fileTimeRef = useRef(fileTime);
@@ -1340,50 +1428,72 @@ function TheaterContent({
         </div>
 
         {/* Center unified pill container */}
-        <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141417] p-1">
-          <button
-            type="button"
-            onClick={() => setStageMode("link")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
-              stageMode === "link"
-                ? "bg-white font-semibold text-zinc-950 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <Film className="h-3.5 w-3.5" />
-            <span>Link Sync</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setStageMode("screen")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
-              stageMode === "screen"
-                ? "bg-white font-semibold text-zinc-950 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <Monitor className="h-3.5 w-3.5" />
-            <span>Screen Share</span>
-            {hasActiveScreenShare && (
-              <span
-                className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"
-                title="Screen share active"
-              />
+        {isHost ? (
+          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141417] p-1">
+            <button
+              type="button"
+              onClick={() => handleSelectStageMode("link")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+                stageMode === "link"
+                  ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span>Link Sync</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectStageMode("screen")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+                stageMode === "screen"
+                  ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              <span>Screen Share</span>
+              {hasActiveScreenShare && (
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"
+                  title="Screen share active"
+                />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectStageMode("file")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+                stageMode === "file"
+                  ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <FileVideo className="h-3.5 w-3.5" />
+              <span>Local File</span>
+            </button>
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#141417] px-3 py-1.5 text-xs font-medium text-zinc-200">
+            {stageMode === "link" ? (
+              <Film className="h-3.5 w-3.5 text-amber-400" />
+            ) : stageMode === "screen" ? (
+              <Monitor className="h-3.5 w-3.5 text-amber-400" />
+            ) : (
+              <FileVideo className="h-3.5 w-3.5 text-amber-400" />
             )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setStageMode("file")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
-              stageMode === "file"
-                ? "bg-white font-semibold text-zinc-950 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <FileVideo className="h-3.5 w-3.5" />
-            <span>Local File</span>
-          </button>
-        </div>
+            <span>
+              {stageMode === "link"
+                ? "Link Sync"
+                : stageMode === "screen"
+                ? "Screen Share"
+                : "Local File"}
+            </span>
+            {stageMode === "screen" && hasActiveScreenShare && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+          </div>
+        )}
 
         {/* Right unified pill container */}
         <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#141417] p-1.5">
@@ -1508,47 +1618,66 @@ function TheaterContent({
             </span>
           </div>
 
-          <div className="flex items-center gap-0.5 justify-self-center rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
-            <button
-              type="button"
-              onClick={() => setStageMode("link")}
-              aria-label="Link Sync"
-              className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                stageMode === "link"
-                  ? "bg-white text-zinc-950"
-                  : "text-zinc-400"
-              }`}
-            >
-              <Film className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setStageMode("screen")}
-              aria-label="Screen Share"
-              className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                stageMode === "screen"
-                  ? "bg-white text-zinc-950"
-                  : "text-zinc-400"
-              }`}
-            >
-              <Monitor className="h-3.5 w-3.5" />
-              {hasActiveScreenShare && (
-                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+          {isHost ? (
+            <div className="flex items-center gap-0.5 justify-self-center rounded-xl border border-white/[0.08] bg-[#141417] p-0.5">
+              <button
+                type="button"
+                onClick={() => handleSelectStageMode("link")}
+                aria-label="Link Sync"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "link"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectStageMode("screen")}
+                aria-label="Screen Share"
+                className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "screen"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                {hasActiveScreenShare && (
+                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectStageMode("file")}
+                aria-label="Local File"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "file"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <FileVideo className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-1 justify-self-center rounded-xl border border-white/[0.08] bg-[#141417] px-2.5 py-1 text-[11px] font-medium text-zinc-200">
+              {stageMode === "link" ? (
+                <Film className="h-3 w-3 text-amber-400" />
+              ) : stageMode === "screen" ? (
+                <Monitor className="h-3 w-3 text-amber-400" />
+              ) : (
+                <FileVideo className="h-3 w-3 text-amber-400" />
               )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setStageMode("file")}
-              aria-label="Local File"
-              className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                stageMode === "file"
-                  ? "bg-white text-zinc-950"
-                  : "text-zinc-400"
-              }`}
-            >
-              <FileVideo className="h-3.5 w-3.5" />
-            </button>
-          </div>
+              <span>
+                {stageMode === "link"
+                  ? "Link Sync"
+                  : stageMode === "screen"
+                  ? "Screen Share"
+                  : "Local File"}
+              </span>
+            </div>
+          )}
 
           <button
             type="button"
@@ -1809,19 +1938,21 @@ function TheaterContent({
               >
                 {stageMode !== "screen" && (
                   <>
-                    <button
-                      type="button"
-                      onClick={handleTogglePlay}
-                      title={isActivePlaying ? "Pause" : "Play"}
-                      aria-label={isActivePlaying ? "Pause" : "Play"}
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition hover:bg-white/20"
-                    >
-                      {isActivePlaying ? (
-                        <Pause className="h-4 w-4 fill-current" />
-                      ) : (
-                        <Play className="h-4 w-4 translate-x-[1.5px] fill-current" />
-                      )}
-                    </button>
+                    {isHost && (
+                      <button
+                        type="button"
+                        onClick={handleTogglePlay}
+                        title={isActivePlaying ? "Pause" : "Play"}
+                        aria-label={isActivePlaying ? "Pause" : "Play"}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition hover:bg-white/20"
+                      >
+                        {isActivePlaying ? (
+                          <Pause className="h-4 w-4 fill-current" />
+                        ) : (
+                          <Play className="h-4 w-4 translate-x-[1.5px] fill-current" />
+                        )}
+                      </button>
+                    )}
 
                     {isHost && (
                       <div className="flex shrink-0 items-center gap-1">
@@ -1873,10 +2004,7 @@ function TheaterContent({
                               activeTime.current,
                               activeTime.duration || 0
                             )}
-                            disabled={
-                              !activeTime.duration ||
-                              (stageMode === "file" && !isHost)
-                            }
+                            disabled={!activeTime.duration || !isHost}
                             onChange={(e) => {
                               handleSeek(Number(e.target.value));
                               if (isFullscreen) {
@@ -1954,19 +2082,21 @@ function TheaterContent({
             <div className="flex w-full shrink-0 items-center gap-2 border-y border-white/[0.06] bg-[#141418] px-3 py-1.5 lg:hidden">
               {stageMode !== "screen" ? (
                 <>
-                  <button
-                    type="button"
-                    onClick={handleTogglePlay}
-                    title={isActivePlaying ? "Pause" : "Play"}
-                    aria-label={isActivePlaying ? "Pause" : "Play"}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-100 transition hover:bg-white/20"
-                  >
-                    {isActivePlaying ? (
-                      <Pause className="h-4 w-4 fill-current" />
-                    ) : (
-                      <Play className="h-4 w-4 translate-x-[1.5px] fill-current" />
-                    )}
-                  </button>
+                  {isHost && (
+                    <button
+                      type="button"
+                      onClick={handleTogglePlay}
+                      title={isActivePlaying ? "Pause" : "Play"}
+                      aria-label={isActivePlaying ? "Pause" : "Play"}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-100 transition hover:bg-white/20"
+                    >
+                      {isActivePlaying ? (
+                        <Pause className="h-4 w-4 fill-current" />
+                      ) : (
+                        <Play className="h-4 w-4 translate-x-[1.5px] fill-current" />
+                      )}
+                    </button>
+                  )}
 
                   {isHost && (
                     <div className="flex shrink-0 items-center gap-1">
@@ -2017,10 +2147,7 @@ function TheaterContent({
                             activeTime.current,
                             activeTime.duration || 0
                           )}
-                          disabled={
-                            !activeTime.duration ||
-                            (stageMode === "file" && !isHost)
-                          }
+                          disabled={!activeTime.duration || !isHost}
                           onChange={(e) => handleSeek(Number(e.target.value))}
                           style={{
                             background: `linear-gradient(to right, #f59e0b ${pct}%, #3f3f46 ${pct}%)`,
@@ -2080,6 +2207,7 @@ function TheaterContent({
           >
             {hasLiveKit ? (
               <MediaControlBar
+                isHost={isHost}
                 onLeave={onLeave}
                 isTheaterMode={isTheaterMode}
                 onToggleTheaterMode={() => setIsTheaterMode((prev) => !prev)}
@@ -2226,15 +2354,15 @@ function TheaterContent({
 
 function RoomPageInner() {
   const params = useParams<{ id: string }>();
-  const searchParams = useSearchParams();
   const router = useRouter();
 
   const roomId = decodeURIComponent(String(params?.id || ""))
     .trim()
     .toUpperCase();
-  const isHost = searchParams.get("host") === "1";
 
   const [mounted, setMounted] = useState(false);
+  const [userId, setUserId] = useState<string>("");
+  const [isHost, setIsHost] = useState(false);
   const [profile, setProfile] = useState<UserProfile>({
     displayName: "",
     avatar: "preset:cinema-cat",
@@ -2267,6 +2395,20 @@ function RoomPageInner() {
     queueMicrotask(() => {
       const stored = loadStoredProfile();
       setProfile(stored);
+      try {
+        let uid = localStorage.getItem("huss_user_id");
+        if (!uid || !uid.trim()) {
+          uid =
+            typeof crypto !== "undefined" &&
+            typeof crypto.randomUUID === "function"
+              ? crypto.randomUUID()
+              : `${Date.now()}-${Math.random()}`;
+          localStorage.setItem("huss_user_id", uid);
+        }
+        setUserId(uid.trim());
+      } catch {
+        // Ignore localStorage errors
+      }
       if (roomId) {
         try {
           const savedPin = sessionStorage.getItem(`huss_pin_${roomId}`);
@@ -2313,12 +2455,14 @@ function RoomPageInner() {
             room: roomId,
             username: displayName,
             avatar: profile.avatar,
+            ...(userId ? { userId } : {}),
             ...(pinToSend ? { pin: pinToSend } : {}),
           }),
         });
         const data = (await res.json()) as {
           token?: string;
           isLocked?: boolean;
+          isHost?: boolean;
           error?: string;
           code?: string;
         };
@@ -2366,6 +2510,7 @@ function RoomPageInner() {
           setPinRequired(false);
           setPinError(null);
           setIsLocked(Boolean(data.isLocked));
+          setIsHost(Boolean(data.isHost));
           if (pinToSend) {
             setRoomPin(pinToSend);
             try {
@@ -2393,7 +2538,7 @@ function RoomPageInner() {
     return () => {
       cancelled = true;
     };
-  }, [mounted, displayName, profile.avatar, roomId, roomPin, tokenAttempt]);
+  }, [mounted, displayName, profile.avatar, roomId, roomPin, userId, tokenAttempt]);
 
   const handleUnlockRoom = (e: React.FormEvent) => {
     e.preventDefault();

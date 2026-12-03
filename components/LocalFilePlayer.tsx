@@ -1672,6 +1672,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                   ? `Watching ${streamerName}'s stream`
                   : "No local video selected"}
               </span>
+              {isReceivingStream && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>LIVE</span>
+                </span>
+              )}
               {isBroadcasting && (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
@@ -1681,19 +1687,21 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="video/*,.mkv,.mp4,.webm,.mov,.avi"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleFile(file);
-                  e.target.value = "";
-                }}
-                className="hidden"
-              />
+              {isHost && (
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="video/*,.mkv,.mp4,.webm,.mov,.avi"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) handleFile(file);
+                    e.target.value = "";
+                  }}
+                  className="hidden"
+                />
+              )}
 
-              {!isReceivingStream && (
+              {isHost && !isReceivingStream && (
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
@@ -1716,7 +1724,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 </button>
               )}
 
-              {objectUrl && (
+              {isHost && objectUrl && (
                 <>
                   {/* Audio Track Switcher Button + Portal Popover */}
                   <div className="relative">
@@ -2466,17 +2474,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                 Waiting for host to stream a local video...
               </h2>
               <p className="mt-1.5 text-xs text-zinc-400">
-                Once the host picks a movie, it will stream right here
-                automatically with audio.
+                Once the host starts a movie, it will play here automatically
+                with audio.
               </p>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#1A1B21] px-3 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800"
-              >
-                <Upload className="h-3 w-3 text-amber-400" />
-                Or load a video file yourself
-              </button>
             </div>
           )}
 

@@ -186,6 +186,7 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
     {
       roomId,
       username,
+      isHost = false,
       isFullscreen = false,
       showCenterControls = false,
       centerFlash = null,
@@ -602,6 +603,7 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
 
   const handleLoadUrl = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isHost) return;
     const trimmed = urlInput.trim();
     if (!trimmed) return;
 
@@ -618,19 +620,19 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
   };
 
   const handleNativePlay = () => {
-    if (isRemoteRef.current) return;
+    if (!isHost || isRemoteRef.current) return;
     setPlaying(true);
     broadcastEvent("play", { playing: true });
   };
 
   const handleNativePause = () => {
-    if (isRemoteRef.current) return;
+    if (!isHost || isRemoteRef.current) return;
     setPlaying(false);
     broadcastEvent("pause", { playing: false });
   };
 
   const handleNativeSeeked = () => {
-    if (isRemoteRef.current) return;
+    if (!isHost || isRemoteRef.current) return;
     broadcastEvent("seek");
   };
 
@@ -653,26 +655,37 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
     >
       {/* URL Bar (hidden in fullscreen) */}
       {!isFullscreen && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#121317] px-3 py-2 sm:px-4">
-        <form onSubmit={handleLoadUrl} className="flex min-w-0 flex-1 gap-2">
-          <div className="relative flex min-w-0 flex-1 items-center">
-            <Link2 className="pointer-events-none absolute left-3 h-4 w-4 text-zinc-500" />
-            <input
-              type="url"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="Paste YouTube URL or direct .mp4 / .webm / .m3u8 URL..."
-              className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-1 focus:ring-amber-500/30"
-            />
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-3 py-2 sm:px-4">
+        {isHost ? (
+          <form onSubmit={handleLoadUrl} className="flex min-w-0 flex-1 gap-2">
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <Link2 className="pointer-events-none absolute left-3 h-4 w-4 text-zinc-500" />
+              <input
+                type="url"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="Paste YouTube URL or direct .mp4 / .webm / .m3u8 URL..."
+                className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-1 focus:ring-amber-500/30"
+              />
+            </div>
+            <button
+              type="submit"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-[#09090B] transition hover:bg-amber-400 active:scale-[0.99]"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              Load
+            </button>
+          </form>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-xs font-medium text-zinc-300">
+            <Film className="h-4 w-4 shrink-0 text-amber-500" />
+            <span className="truncate">
+              {mediaUrl
+                ? "Watching host's synced video"
+                : "Waiting for host to load a video"}
+            </span>
           </div>
-          <button
-            type="submit"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-[#09090B] transition hover:bg-amber-400 active:scale-[0.99]"
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            Load
-          </button>
-        </form>
+        )}
 
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {lastSyncNote && (
@@ -689,7 +702,9 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
             className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40 sm:px-2.5 sm:py-1.5"
           >
             <RefreshCw className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-            <span className="hidden sm:inline">Sync</span>
+            <span className="hidden sm:inline">
+              {isHost ? "Sync" : "Re-sync"}
+            </span>
           </button>
           <span
             className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium ${
@@ -781,7 +796,7 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
               className="h-full w-full cursor-pointer bg-black object-contain"
             />
           )
-        ) : (
+        ) : isHost ? (
           <div className="flex max-w-md flex-col items-center px-6 text-center">
             <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121317] text-amber-500 shadow-lg">
               <Film className="h-7 w-7" />
@@ -799,6 +814,19 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
                 .m3u8
               </code>{" "}
               URL above to watch together in real time.
+            </p>
+          </div>
+        ) : (
+          <div className="flex max-w-md flex-col items-center px-6 text-center">
+            <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121317] text-amber-500 shadow-lg">
+              <Film className="h-7 w-7" />
+            </div>
+            <h2 className="font-heading text-lg font-semibold text-zinc-100">
+              Waiting for host to load a video...
+            </h2>
+            <p className="mt-1.5 text-sm text-zinc-400">
+              Once the host loads a YouTube or video link, it will play here in
+              sync.
             </p>
           </div>
         )}
