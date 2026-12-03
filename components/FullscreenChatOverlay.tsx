@@ -212,6 +212,7 @@ export default function FullscreenChatOverlay({
     return (
       <button
         type="button"
+        data-fullscreen-ui="true"
         onClick={(e) => {
           e.stopPropagation();
           onOpen();
@@ -225,10 +226,10 @@ export default function FullscreenChatOverlay({
         onMouseEnter={() => onPointerHoverChange?.(true)}
         onMouseLeave={() => onPointerHoverChange?.(false)}
         aria-label="Open fullscreen chat"
-        className={`absolute right-4 top-4 z-50 flex cursor-auto items-center gap-2 rounded-full px-3 py-2 text-xs font-semibold text-white/95 transition-all duration-300 hover:scale-[1.03] active:scale-95 ${
+        className={`absolute right-4 top-4 z-50 flex cursor-auto touch-manipulation items-center gap-2 rounded-full px-3 py-2 text-xs font-semibold text-white/95 transition-opacity duration-150 hover:scale-[1.03] active:scale-95 ${
           isVisible
-            ? "translate-y-0 opacity-100"
-            : "pointer-events-none -translate-y-1 opacity-0"
+            ? "opacity-100"
+            : "pointer-events-none opacity-0"
         } ${LIQUID_GLASS_SURFACE}`}
       >
         <MessageCircle className="h-3.5 w-3.5 text-amber-400" />
@@ -245,6 +246,7 @@ export default function FullscreenChatOverlay({
   return (
     <>
       <div
+        data-fullscreen-ui="true"
         onClick={stopAll}
         onDoubleClick={stopAll}
         onMouseDown={stopAll}

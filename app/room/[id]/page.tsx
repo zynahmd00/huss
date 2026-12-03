@@ -775,6 +775,10 @@ function TheaterContent({
   const isFullscreenChatOpenRef = useRef(false);
   const isPointerOverUiRef = useRef(false);
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
+    null
+  );
+  const lastTouchHandledAtRef = useRef<number>(0);
   const stageModeRef = useRef<StageMode>(stageMode);
   const stageChannelRef = useRef<RealtimeChannel | null>(null);
   const isHostRef = useRef(isHost);
@@ -924,10 +928,32 @@ function TheaterContent({
     };
   }, []);
 
+  const resetControlsTimer = useCallback(() => {
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    setControlsVisible(true);
+    if (
+      isFullscreen &&
+      isActivePlaying &&
+      !isFullscreenChatOpenRef.current &&
+      !isPointerOverUiRef.current
+    ) {
+      hideTimerRef.current = setTimeout(() => {
+        if (isFullscreenChatOpenRef.current || isPointerOverUiRef.current) {
+          return;
+        }
+        setControlsVisible(false);
+      }, 3500);
+    }
+  }, [isFullscreen, isActivePlaying]);
+
   const scheduleHideControls = useCallback(
-    (currentlyPlaying: boolean, delayMs = 3000) => {
+    (currentlyPlaying: boolean, delayMs = 3500) => {
       if (hideTimerRef.current) {
         clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
       }
       if (isFullscreenChatOpenRef.current || isPointerOverUiRef.current) {
         return;
@@ -1073,7 +1099,14 @@ function TheaterContent({
   }, []);
 
   const handleStageActivity = useCallback(
-    (e?: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) => {
+    (
+      e?:
+        | React.MouseEvent<HTMLDivElement>
+        | React.PointerEvent<HTMLDivElement>
+    ) => {
+      if (e && "pointerType" in e && e.pointerType === "touch") {
+        return;
+      }
       if (e && isFullscreen) {
         const prev = lastMousePosRef.current;
         const dx = prev ? Math.abs(e.clientX - prev.x) : 999;
@@ -1083,10 +1116,66 @@ function TheaterContent({
           return;
         }
       }
-      setControlsVisible(true);
-      scheduleHideControls(isActivePlaying, isFullscreen ? 3000 : 2500);
+      resetControlsTimer();
     },
-    [isFullscreen, isActivePlaying, scheduleHideControls]
+    [isFullscreen, resetControlsTimer]
+  );
+
+  const handleStagePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType !== "touch") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'button, input, [role="slider"], [data-fullscreen-ui="true"]'
+        )
+      ) {
+        resetControlsTimer();
+        touchStartRef.current = null;
+        return;
+      }
+      touchStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        time: Date.now(),
+      };
+    },
+    [resetControlsTimer]
+  );
+
+  const handleStagePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType !== "touch") return;
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'button, input, [role="slider"], [data-fullscreen-ui="true"]'
+        )
+      ) {
+        resetControlsTimer();
+        return;
+      }
+
+      if (!start || !isFullscreen) return;
+      const dx = Math.abs(e.clientX - start.x);
+      const dy = Math.abs(e.clientY - start.y);
+      if (dx < 12 && dy < 12) {
+        lastTouchHandledAtRef.current = Date.now();
+        if (!controlsVisible) {
+          resetControlsTimer();
+        } else if (!isFullscreenChatOpenRef.current) {
+          if (hideTimerRef.current) {
+            clearTimeout(hideTimerRef.current);
+            hideTimerRef.current = null;
+          }
+          setControlsVisible(false);
+        }
+      }
+    },
+    [isFullscreen, controlsVisible, resetControlsTimer]
   );
 
   const handleToggleFullscreen = async () => {
@@ -1341,19 +1430,24 @@ function TheaterContent({
 
       const runSingleTap = () => {
         if (isFullscreen) {
-          if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+          if (Date.now() - lastTouchHandledAtRef.current < 350) {
+            if (zone === "center" && canControlPlayback && controlsVisible) {
+              handleTogglePlay();
+              triggerCenterFlash(isActivePlaying ? "pause" : "play");
+            }
+            return;
+          }
           if (!controlsVisible) {
-            setControlsVisible(true);
-            hideTimerRef.current = setTimeout(() => {
-              setControlsVisible(false);
-            }, 3000);
+            resetControlsTimer();
           } else if (zone === "center" && canControlPlayback) {
             handleTogglePlay();
             triggerCenterFlash(isActivePlaying ? "pause" : "play");
-            hideTimerRef.current = setTimeout(() => {
-              setControlsVisible(false);
-            }, 3000);
-          } else {
+            resetControlsTimer();
+          } else if (!isFullscreenChatOpenRef.current) {
+            if (hideTimerRef.current) {
+              clearTimeout(hideTimerRef.current);
+              hideTimerRef.current = null;
+            }
             setControlsVisible(false);
           }
         } else if (canControlPlayback) {
@@ -1399,6 +1493,7 @@ function TheaterContent({
       handleSkip,
       triggerCenterFlash,
       triggerSkipFeedback,
+      resetControlsTimer,
     ]
   );
 
@@ -1921,11 +2016,13 @@ function TheaterContent({
             {/* Cinema Stage Container */}
             <div
               ref={stageContainerRef}
+              onPointerDown={handleStagePointerDown}
+              onPointerUp={handleStagePointerUp}
               onPointerMove={handleStageActivity}
               onMouseMove={handleStageActivity}
               onMouseEnter={() => handleStageActivity()}
               onClick={handleStageClick}
-              className={`relative overflow-hidden bg-[#050507] transition-all duration-200 ${
+              className={`relative touch-manipulation overflow-hidden bg-[#050507] transition-all duration-200 ${
                 isFullscreen
                   ? `h-full w-full ${
                       isActivePlaying &&
@@ -2076,16 +2173,17 @@ function TheaterContent({
             {stageMode === "link" && isLinkYouTube ? null : (
               /* Auto-hiding Glassmorphic Cinema Control Bar (Desktop, and all screens in Fullscreen) */
               <div
+                data-fullscreen-ui="true"
                 onClick={(e) => {
                   e.stopPropagation();
                   if (isFullscreen) {
-                    scheduleHideControls(isActivePlaying, 3000);
+                    resetControlsTimer();
                   }
                 }}
                 onPointerDown={(e) => {
                   e.stopPropagation();
                   if (isFullscreen) {
-                    scheduleHideControls(isActivePlaying, 3000);
+                    resetControlsTimer();
                   }
                 }}
                 onMouseEnter={() => {
@@ -2097,17 +2195,18 @@ function TheaterContent({
                 onMouseLeave={() => {
                   isPointerOverUiRef.current = false;
                   setIsPointerOverUi(false);
-                  scheduleHideControls(
-                    isActivePlaying,
-                    isFullscreen ? 3000 : 2500
-                  );
+                  if (isFullscreen) {
+                    resetControlsTimer();
+                  } else {
+                    scheduleHideControls(isActivePlaying, 2500);
+                  }
                 }}
-                className={`absolute bottom-3 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 cursor-auto items-center gap-3 rounded-2xl border border-white/15 bg-[#1A1815]/80 px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-all duration-300 ${
+                className={`absolute bottom-3 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 cursor-auto touch-manipulation items-center gap-3 rounded-2xl border border-white/15 bg-[#1A1815]/80 px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-opacity duration-150 ${
                   isFullscreen ? "flex" : "hidden lg:flex"
                 } ${
                   showOverlayBar
-                    ? "translate-y-0 opacity-100"
-                    : "pointer-events-none translate-y-2 opacity-0"
+                    ? "opacity-100"
+                    : "pointer-events-none opacity-0"
                 } ${stageMode === "screen" ? "!w-auto" : ""}`}
               >
                 {stageMode !== "screen" && (

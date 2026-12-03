@@ -2404,7 +2404,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                   "This browser cannot natively decode this file's video/audio codec (common with some .mkv HEVC/AC3 files). Try Chrome/Edge, or play it in VLC/MPV and use Screen Share."
                 )
               }
-              className="h-full w-full cursor-pointer bg-black object-contain"
+              className="h-full w-full cursor-pointer touch-manipulation bg-black object-contain"
             />
           ) : isReceivingStream ? (
             <div

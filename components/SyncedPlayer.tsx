@@ -793,7 +793,7 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
                   "Could not play this video URL. Check that it is a direct .mp4/.webm/.m3u8 stream."
                 )
               }
-              className="h-full w-full cursor-pointer bg-black object-contain"
+              className="h-full w-full cursor-pointer touch-manipulation bg-black object-contain"
             />
           )
         ) : isHost ? (
