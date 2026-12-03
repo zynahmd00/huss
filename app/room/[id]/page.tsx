@@ -37,7 +37,6 @@ import {
 import {
   AlertTriangle,
   ArrowLeft,
-  AudioLines,
   Check,
   ChevronDown,
   ChevronUp,
@@ -240,98 +239,65 @@ function ParticipantAvatarTile({
     cameraTrack &&
     isTrackReference(cameraTrack) &&
     !cameraTrack.publication.isMuted;
-
-  if (hasLiveVideo) {
-    return (
-      <div
-        className={`group relative col-span-3 aspect-video overflow-hidden rounded-xl border bg-[#1B1C22] transition ${
-          isSpeaking
-            ? "border-amber-500/70 shadow-[0_0_16px_-2px_rgba(245,158,11,0.45)]"
-            : "border-white/[0.06]"
-        }`}
-      >
-        <VideoTrack
-          trackRef={cameraTrack}
-          className="h-full w-full object-cover"
-        />
-        {isSpeaking && (
-          <span
-            title="Speaking"
-            className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#09090B]/75 text-amber-400 backdrop-blur"
-          >
-            <AudioLines className="h-3 w-3 animate-pulse" />
-          </span>
-        )}
-        {participant.isLocal && onEditOwnProfile && (
-          <button
-            type="button"
-            onClick={onEditOwnProfile}
-            title="Edit profile"
-            aria-label="Edit your profile"
-            className="absolute bottom-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-[#09090B]/80 text-zinc-200 opacity-80 backdrop-blur transition hover:border-amber-500/50 hover:text-amber-400 sm:opacity-0 sm:group-hover:opacity-100"
-          >
-            <Pencil className="h-3 w-3" />
-          </button>
-        )}
-        <div className="absolute bottom-1.5 left-1.5 flex max-w-[75%] items-center gap-1 rounded-md bg-[#09090B]/75 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 backdrop-blur">
-          <span className="truncate">{displayName}</span>
-          {meta.isHost && (
-            <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-amber-300">
-              Host
-            </span>
-          )}
-        </div>
-      </div>
-    );
-  }
+  const isMicEnabled = participant.isMicrophoneEnabled;
 
   return (
     <div
-      className={`group relative flex flex-col items-center justify-center gap-1.5 rounded-xl border bg-[#1B1C22] p-2.5 transition ${
-        isSpeaking
-          ? "border-amber-500/60 shadow-[0_0_14px_-2px_rgba(245,158,11,0.45)]"
-          : "border-white/[0.06]"
+      className={`group relative aspect-[4/4.2] w-full overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/90 transition-all ${
+        isSpeaking ? "ring-2 ring-[var(--huss-accent)]" : ""
       }`}
     >
-      <div className="relative">
-        <UserAvatar
-          name={displayName}
-          avatar={meta.avatar}
-          size="md"
-          className={`ring-2 transition ${
-            isSpeaking
-              ? "ring-amber-400 shadow-[0_0_14px_rgba(245,158,11,0.6)]"
-              : "ring-amber-500/80"
-          }`}
+      {hasLiveVideo ? (
+        <VideoTrack
+          trackRef={cameraTrack}
+          className="h-full w-full object-cover [transform:none]"
         />
-        {participant.isLocal && onEditOwnProfile && (
-          <button
-            type="button"
-            onClick={onEditOwnProfile}
-            title="Edit your profile"
-            aria-label="Edit your profile"
-            className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border border-white/15 bg-[#121317] text-amber-400 shadow transition hover:scale-110 hover:bg-zinc-800 sm:opacity-0 sm:group-hover:opacity-100"
-          >
-            <Pencil className="h-2.5 w-2.5" />
-          </button>
-        )}
-      </div>
-
-      {isSpeaking && (
-        <span
-          title="Speaking"
-          className="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#09090B]/80 text-amber-400"
-        >
-          <AudioLines className="h-2.5 w-2.5 animate-pulse" />
-        </span>
+      ) : (
+        <div className="flex h-full w-full items-center justify-center bg-gradient-to-b from-zinc-800/35 via-zinc-900/80 to-zinc-950/90 pb-5">
+          <UserAvatar
+            name={displayName}
+            avatar={meta.avatar}
+            size="md"
+            className={`!h-14 !w-14 ring-2 transition ${
+              isSpeaking ? "ring-[var(--huss-accent)]" : "ring-white/15"
+            }`}
+          />
+        </div>
       )}
 
-      <div className="flex max-w-full items-center justify-center gap-1">
-        <span className="truncate text-center text-[11px] font-medium text-zinc-300">
+      {participant.isLocal && onEditOwnProfile && (
+        <button
+          type="button"
+          onClick={onEditOwnProfile}
+          title="Edit profile"
+          aria-label="Edit your profile"
+          className="absolute left-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 text-zinc-200 opacity-80 backdrop-blur-md transition hover:border-[var(--huss-accent)]/50 hover:text-[var(--huss-accent-light)] sm:opacity-0 sm:group-hover:opacity-100"
+        >
+          <Pencil className="h-3 w-3" />
+        </button>
+      )}
+
+      <span
+        title={isMicEnabled ? (isSpeaking ? "Speaking" : "Mic on") : "Muted"}
+        className="absolute right-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 backdrop-blur-md"
+      >
+        {isMicEnabled ? (
+          <Mic
+            className={`h-3.5 w-3.5 ${
+              isSpeaking ? "text-[var(--huss-accent-light)]" : "text-zinc-200"
+            }`}
+          />
+        ) : (
+          <MicOff className="h-3.5 w-3.5 text-zinc-400" />
+        )}
+      </span>
+
+      <div className="absolute inset-x-2.5 bottom-2.5 z-10 flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-zinc-950/60 px-2.5 py-1.5 backdrop-blur-md">
+        <span className="truncate text-xs font-medium text-white">
           {displayName}
         </span>
         {meta.isHost && (
-          <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-amber-300">
+          <span className="shrink-0 rounded border border-[var(--huss-accent)]/40 bg-[var(--huss-accent)]/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-[var(--huss-accent-light)]">
             Host
           </span>
         )}
@@ -352,7 +318,7 @@ function WebcamGrid({
   );
 
   return (
-    <div className="grid max-h-full w-full grid-cols-3 content-start gap-2.5 overflow-y-auto p-3">
+    <div className="grid max-h-full w-full grid-cols-2 content-start gap-2.5 overflow-y-auto p-3">
       {participants.map((p) => {
         const camTrack = cameraTracks.find(
           (t) => t.participant.identity === p.identity
@@ -2642,26 +2608,36 @@ function TheaterContent({
                   onEditOwnProfile={() => setShowProfileModal(true)}
                 />
               ) : (
-                <div className="grid grid-cols-3 gap-2.5 p-3">
+                <div className="grid grid-cols-2 gap-2.5 p-3">
                   <button
                     type="button"
                     onClick={() => setShowProfileModal(true)}
-                    className="group relative flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.06] bg-[#1B1C22] p-2.5 transition hover:border-amber-500/40"
+                    className="group relative aspect-[4/4.2] w-full overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/90 text-left transition-all hover:border-[var(--huss-accent)]/50"
                   >
-                    <div className="relative">
+                    <div className="flex h-full w-full items-center justify-center bg-gradient-to-b from-zinc-800/35 via-zinc-900/80 to-zinc-950/90 pb-5">
                       <UserAvatar
                         name={username}
                         avatar={profile.avatar}
                         size="md"
-                        className="ring-2 ring-amber-500/80"
+                        className="!h-14 !w-14 ring-2 ring-white/15"
                       />
-                      <span className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border border-white/15 bg-[#121317] text-amber-400 shadow">
-                        <Pencil className="h-2.5 w-2.5" />
-                      </span>
                     </div>
-                    <span className="max-w-full truncate text-[11px] font-medium text-zinc-300">
-                      {username}
+                    <span className="absolute left-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 text-zinc-200 opacity-80 backdrop-blur-md transition group-hover:text-[var(--huss-accent-light)] sm:opacity-0 sm:group-hover:opacity-100">
+                      <Pencil className="h-3 w-3" />
                     </span>
+                    <span className="absolute right-2.5 top-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-black/50 backdrop-blur-md">
+                      <MicOff className="h-3.5 w-3.5 text-zinc-400" />
+                    </span>
+                    <div className="absolute inset-x-2.5 bottom-2.5 z-10 flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-zinc-950/60 px-2.5 py-1.5 backdrop-blur-md">
+                      <span className="truncate text-xs font-medium text-white">
+                        {username}
+                      </span>
+                      {isHost && (
+                        <span className="shrink-0 rounded border border-[var(--huss-accent)]/40 bg-[var(--huss-accent)]/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-[var(--huss-accent-light)]">
+                          Host
+                        </span>
+                      )}
+                    </div>
                   </button>
                 </div>
               )}
