@@ -205,3 +205,120 @@ h3,
   object-position: center 48% !important;
   transform-origin: center 48% !important;
 }
+
+/* Opening Splash Screen */
+html[data-skip-splash="1"] #huss-splash {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .huss-splash-dot,
+  .huss-splash-ripple {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+
+  .huss-splash-overlay {
+    animation: huss-splash-exit 370ms cubic-bezier(0.22, 1, 0.36, 1) 950ms both;
+  }
+
+  .huss-splash-glow {
+    animation: huss-glow-bloom 650ms ease-out 0ms both;
+  }
+
+  .huss-splash-dot {
+    animation: huss-dot-pop 530ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+  }
+
+  .huss-splash-ripple {
+    animation: huss-dot-ripple 530ms cubic-bezier(0.16, 1, 0.3, 1) 120ms both;
+  }
+
+  .huss-splash-mark {
+    animation: huss-mark-settle 520ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
+  }
+
+  .huss-splash-wordmark {
+    animation: huss-wordmark-in 520ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
+  }
+}
+
+@keyframes huss-glow-bloom {
+  0% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes huss-dot-pop {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.38);
+  }
+  65% {
+    transform: scale(0.95);
+  }
+  84% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes huss-dot-ripple {
+  0% {
+    opacity: 0;
+    transform: scale(1);
+  }
+  8% {
+    opacity: 0.65;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(4.8);
+  }
+}
+
+@keyframes huss-mark-settle {
+  0% {
+    transform: translateY(0);
+  }
+  100% {
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes huss-wordmark-in {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 0.92;
+    transform: translateY(0);
+  }
+}
+
+@keyframes huss-splash-exit {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+    pointer-events: auto;
+  }
+  5% {
+    pointer-events: none;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.04);
+    pointer-events: none;
+  }
+}

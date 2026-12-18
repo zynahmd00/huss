@@ -3,6 +3,7 @@ import { Inter, Plus_Jakarta_Sans } from "next/font/google";
 import "@livekit/components-styles";
 import "./globals.css";
 import ServiceWorkerRegister from "@/components/ServiceWorkerRegister";
+import SplashScreen from "@/components/SplashScreen";
 
 const plusJakartaSans = Plus_Jakarta_Sans({
   variable: "--font-heading",
@@ -88,7 +89,7 @@ export default function RootLayout({
       <head>
         <script
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var t=localStorage.getItem("huss_theme");if(t){document.documentElement.dataset.theme=t;}}catch(e){}})();`,
+            __html: `(function(){try{var t=localStorage.getItem("huss_theme");if(t){document.documentElement.dataset.theme=t;}if(sessionStorage.getItem("huss_splash_seen")==="1"||window.matchMedia("(prefers-reduced-motion: reduce)").matches){document.documentElement.dataset.skipSplash="1";}}catch(e){}})();`,
           }}
         />
       </head>
@@ -96,6 +97,7 @@ export default function RootLayout({
         suppressHydrationWarning
         className="min-h-full flex flex-col bg-[var(--huss-bg)] text-zinc-100 selection:bg-amber-500/30 selection:text-amber-200"
       >
+        <SplashScreen />
         <ServiceWorkerRegister />
         {children}
       </body>
