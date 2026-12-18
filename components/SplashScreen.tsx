@@ -36,26 +36,34 @@ function HussMarkSvg({
 function HussLockup({
   textColor = "#FFFFFF",
   dotColor = "#F43F5E",
-  markFill = "#FFFFFF",
+  glowDots = false,
 }: {
   textColor?: string;
   dotColor?: string;
-  markFill?: string;
+  glowDots?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-center gap-2.5 whitespace-nowrap">
-      <HussMarkSvg
-        fill={markFill}
-        dotFill={dotColor}
-        className="h-9 w-9 shrink-0 overflow-visible sm:h-10 sm:w-10"
-      />
+    <div
+      style={{ color: textColor }}
+      className="flex items-center justify-center font-heading text-[clamp(3rem,14vw,4.75rem)] font-bold leading-none tracking-[-0.04em] lowercase whitespace-nowrap"
+    >
       <span
-        style={{ color: textColor }}
-        className="font-heading text-3xl font-extrabold tracking-tight lowercase sm:text-4xl"
-      >
-        huss
-        <span style={{ color: dotColor }}>.</span>
-      </span>
+        aria-hidden="true"
+        className="mr-[0.22em] inline-block h-[0.2em] w-[0.2em] shrink-0 rounded-full"
+        style={{
+          backgroundColor: dotColor,
+          boxShadow: glowDots ? `0 0 18px ${dotColor}` : undefined,
+        }}
+      />
+      <span>huss</span>
+      <span
+        aria-hidden="true"
+        className="mb-[0.08em] ml-[0.06em] inline-block h-[0.17em] w-[0.17em] shrink-0 self-end rounded-full"
+        style={{
+          backgroundColor: dotColor,
+          boxShadow: glowDots ? `0 0 14px ${dotColor}` : undefined,
+        }}
+      />
     </div>
   );
 }
@@ -77,7 +85,7 @@ export default function SplashScreen() {
 
     const timer = window.setTimeout(() => {
       setDone(true);
-    }, 2750);
+    }, 2680);
 
     return () => window.clearTimeout(timer);
   }, []);
@@ -89,10 +97,11 @@ export default function SplashScreen() {
       id="huss-splash"
       aria-hidden="true"
       style={{
-        background:
+        backgroundColor: "#09090b",
+        backgroundImage:
           "linear-gradient(180deg, #09090b 0%, #050508 55%, #030305 100%)",
       }}
-      className="huss-prism-overlay fixed inset-0 z-[9999] flex items-center justify-center overflow-hidden select-none"
+      className="huss-prism-overlay fixed inset-0 z-[9999] flex h-[100lvh] min-h-[100dvh] w-screen items-center justify-center overflow-hidden select-none"
     >
       {/* Beat 1: Refractive Glass Squircle */}
       <div className="huss-prism-squircle-shell pointer-events-none relative flex aspect-square w-[clamp(180px,46vw,230px)] items-center justify-center rounded-[28%] bg-[#0b0b10]/70 shadow-[0_24px_80px_rgba(0,0,0,0.85)] backdrop-blur-xl">
@@ -182,29 +191,17 @@ export default function SplashScreen() {
 
         {/* Left chromatic trail layer */}
         <div className="huss-lockup-trail-left pointer-events-none absolute mix-blend-screen">
-          <HussLockup
-            textColor="#FF3B5C"
-            dotColor="#FB923C"
-            markFill="#FF3B5C"
-          />
+          <HussLockup textColor="#FF3B5C" dotColor="#FB923C" />
         </div>
 
         {/* Right chromatic trail layer */}
         <div className="huss-lockup-trail-right pointer-events-none absolute mix-blend-screen">
-          <HussLockup
-            textColor="#38BDF8"
-            dotColor="#60A5FA"
-            markFill="#38BDF8"
-          />
+          <HussLockup textColor="#38BDF8" dotColor="#60A5FA" />
         </div>
 
         {/* Main sharp lockup layer */}
         <div className="huss-lockup-main relative">
-          <HussLockup
-            textColor="#FFFFFF"
-            dotColor="#F43F5E"
-            markFill="#FFFFFF"
-          />
+          <HussLockup textColor="#FFFFFF" dotColor="#F43F5E" glowDots />
         </div>
       </div>
     </div>

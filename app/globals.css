@@ -218,7 +218,7 @@ html[data-skip-splash="1"] #huss-splash {
   }
 
   .huss-prism-overlay {
-    animation: huss-prism-exit 350ms cubic-bezier(0.22, 1, 0.36, 1) 2300ms both;
+    animation: huss-prism-exit 300ms cubic-bezier(0.22, 1, 0.36, 1) 2300ms both;
   }
 
   .huss-prism-squircle-shell {
@@ -246,27 +246,27 @@ html[data-skip-splash="1"] #huss-splash {
   }
 
   .huss-prism-orb {
-    animation: huss-orb-envelope 1150ms cubic-bezier(0.22, 1, 0.36, 1) 900ms both;
+    animation: huss-orb-envelope 1050ms cubic-bezier(0.22, 1, 0.36, 1) 900ms both;
   }
 
   .huss-lockup-main {
-    animation: huss-lockup-reveal 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+    animation: huss-lockup-reveal 750ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
   }
 
   .huss-lockup-trail-left {
-    animation: huss-trail-left 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+    animation: huss-trail-left 700ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
   }
 
   .huss-lockup-trail-right {
-    animation: huss-trail-right 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+    animation: huss-trail-right 700ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
   }
 
   .huss-flare-left {
-    animation: huss-flare-in-left 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+    animation: huss-flare-in-left 700ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
   }
 
   .huss-flare-right {
-    animation: huss-flare-in-right 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+    animation: huss-flare-in-right 700ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
   }
 }
 
