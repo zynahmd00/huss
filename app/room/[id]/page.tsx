@@ -6,6 +6,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
@@ -129,6 +130,7 @@ interface TheaterContentProps {
   hasLiveKit: boolean;
   liveKitError: string | null;
   onDismissLiveKitError: () => void;
+  onReportMediaError?: (msg: string | null) => void;
   onlineCount: number;
   onOnlineCountChange: (count: number) => void;
   onIdleDisconnect: () => void;
@@ -138,9 +140,13 @@ interface TheaterContentProps {
 function ScreenShareStage({
   onStartHint,
   isFullscreen = false,
+  supportsScreenShare = true,
+  onSwitchMode,
 }: {
   onStartHint?: boolean;
   isFullscreen?: boolean;
+  supportsScreenShare?: boolean;
+  onSwitchMode?: (mode: StageMode) => void;
 }) {
   const screenTracks = useTracks(
     [{ source: Track.Source.ScreenShare, withPlaceholder: false }],
@@ -161,6 +167,48 @@ function ScreenShareStage({
           trackRef={activeTrack}
           className="h-full w-full object-contain"
         />
+      </div>
+    );
+  }
+
+  if (!supportsScreenShare) {
+    return (
+      <div
+        className={`flex w-full flex-col items-center justify-center bg-[#050507] px-6 text-center ${
+          isFullscreen ? "h-full" : "aspect-video lg:aspect-auto lg:h-full"
+        }`}
+      >
+        <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121317] text-amber-500 shadow-lg">
+          <MonitorOff className="h-6 w-6" />
+        </div>
+        <h2 className="font-heading text-base font-semibold text-zinc-100 sm:text-lg">
+          Screen Share isn&apos;t supported on this browser
+        </h2>
+        <p className="mt-1.5 max-w-md text-xs text-zinc-400 sm:text-sm">
+          Mobile browsers like Chrome and Firefox on Android can&apos;t
+          broadcast your screen yet. Start Screen Share from a desktop/laptop
+          browser, or stream directly here using Local File or Link Sync.
+        </p>
+        {onSwitchMode && (
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSwitchMode("file")}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400"
+            >
+              <FileVideo className="h-3.5 w-3.5" />
+              <span>Local File</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchMode("link")}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#121317] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+            >
+              <Film className="h-3.5 w-3.5 text-amber-400" />
+              <span>Link Sync</span>
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -743,11 +791,15 @@ function MediaControlBar({
   onLeave,
   isTheaterMode,
   onToggleTheaterMode,
+  supportsScreenShare = true,
+  onReportError,
 }: {
   isHost: boolean;
   onLeave: () => void;
   isTheaterMode: boolean;
   onToggleTheaterMode: () => void;
+  supportsScreenShare?: boolean;
+  onReportError?: (msg: string | null) => void;
 }) {
   const room = useRoomContext();
   const {
@@ -763,6 +815,17 @@ function MediaControlBar({
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
 
+  const reportError = useCallback(
+    (msg: string | null) => {
+      if (onReportError) {
+        onReportError(msg);
+      } else {
+        setMediaError(msg);
+      }
+    },
+    [onReportError]
+  );
+
   useEffect(() => {
     if (!mediaError) return;
     const timer = window.setTimeout(() => {
@@ -775,10 +838,10 @@ function MediaControlBar({
 
   const toggleMic = async () => {
     if (!isConnected) {
-      setMediaError("Still connecting to LiveKit room. Please wait a moment.");
+      reportError("Still connecting to LiveKit room. Please wait a moment.");
       return;
     }
-    setMediaError(null);
+    reportError(null);
     setPendingAction("mic");
     try {
       const nextEnabled = !localParticipant.isMicrophoneEnabled;
@@ -793,7 +856,7 @@ function MediaControlBar({
           : undefined
       );
     } catch (err) {
-      setMediaError(formatMediaError(err, "Microphone"));
+      reportError(formatMediaError(err, "Microphone"));
     } finally {
       setPendingAction(null);
     }
@@ -801,16 +864,16 @@ function MediaControlBar({
 
   const toggleCamera = async () => {
     if (!isConnected) {
-      setMediaError("Still connecting to LiveKit room. Please wait a moment.");
+      reportError("Still connecting to LiveKit room. Please wait a moment.");
       return;
     }
-    setMediaError(null);
+    reportError(null);
     setPendingAction("camera");
     try {
       const nextEnabled = !localParticipant.isCameraEnabled;
       await localParticipant.setCameraEnabled(nextEnabled);
     } catch (err) {
-      setMediaError(formatMediaError(err, "Camera"));
+      reportError(formatMediaError(err, "Camera"));
     } finally {
       setPendingAction(null);
     }
@@ -818,10 +881,16 @@ function MediaControlBar({
 
   const toggleScreenShare = async () => {
     if (!isConnected) {
-      setMediaError("Still connecting to LiveKit room. Please wait a moment.");
+      reportError("Still connecting to LiveKit room. Please wait a moment.");
       return;
     }
-    setMediaError(null);
+    if (!supportsScreenShare && !isScreenShareEnabled) {
+      reportError(
+        "Screen Share isn't supported on this browser. Use Local File or Link Sync instead."
+      );
+      return;
+    }
+    reportError(null);
     setPendingAction("screen");
     try {
       await localParticipant.setScreenShareEnabled(!isScreenShareEnabled, {
@@ -829,7 +898,22 @@ function MediaControlBar({
         resolution: VideoPresets.h1080.resolution,
       });
     } catch (err) {
-      setMediaError(formatMediaError(err, "Screen Share"));
+      if (
+        err instanceof Error &&
+        (err.name === "AbortError" || err.name === "NotAllowedError")
+      ) {
+        return;
+      }
+      if (
+        err instanceof Error &&
+        (err.name === "NotSupportedError" || err.name === "TypeError")
+      ) {
+        reportError(
+          "Screen Share isn't supported on this browser. Use Local File or Link Sync instead."
+        );
+        return;
+      }
+      reportError(formatMediaError(err, "Screen Share"));
     } finally {
       setPendingAction(null);
     }
@@ -1028,6 +1112,7 @@ function TheaterContent({
   hasLiveKit,
   liveKitError,
   onDismissLiveKitError,
+  onReportMediaError,
   onlineCount,
   onOnlineCountChange,
   onIdleDisconnect,
@@ -1036,6 +1121,13 @@ function TheaterContent({
   const maybeRoom = useMaybeRoomContext();
   const username = profile.displayName;
   const [livekitRoom, setLivekitRoom] = useState<Room | null>(null);
+  const supportsScreenShare = useSyncExternalStore(
+    () => () => {},
+    () =>
+      typeof navigator !== "undefined" &&
+      typeof navigator.mediaDevices?.getDisplayMedia === "function",
+    () => true
+  );
   const [locallyMutedIds, setLocallyMutedIds] = useState<
     Record<string, boolean>
   >({});
@@ -2439,9 +2531,18 @@ function TheaterContent({
                 }`}
               >
                 {hasLiveKit ? (
-                  <ScreenShareStage isFullscreen={isFullscreen} />
+                  <ScreenShareStage
+                    isFullscreen={isFullscreen}
+                    supportsScreenShare={supportsScreenShare}
+                    onSwitchMode={isHost ? handleSelectStageMode : undefined}
+                  />
                 ) : (
-                  <ScreenShareStage onStartHint isFullscreen={isFullscreen} />
+                  <ScreenShareStage
+                    onStartHint
+                    isFullscreen={isFullscreen}
+                    supportsScreenShare={supportsScreenShare}
+                    onSwitchMode={isHost ? handleSelectStageMode : undefined}
+                  />
                 )}
               </div>
             )}
@@ -2871,6 +2972,8 @@ function TheaterContent({
                 onLeave={onLeave}
                 isTheaterMode={isTheaterMode}
                 onToggleTheaterMode={() => setIsTheaterMode((prev) => !prev)}
+                supportsScreenShare={supportsScreenShare}
+                onReportError={onReportMediaError}
               />
             ) : (
               <div className="flex items-center justify-between px-3 py-2 text-xs text-zinc-500 lg:px-0 lg:py-0.5">
@@ -3616,6 +3719,16 @@ function RoomPageInner() {
           ) {
             return;
           }
+          if (
+            msg.includes("permission") ||
+            msg.includes("notallowed") ||
+            msg.includes("denied")
+          ) {
+            setLiveKitError(
+              "Mic/Camera blocked — close any floating bubbles/overlays or allow permissions in Chrome's address bar."
+            );
+            return;
+          }
           setLiveKitError(err.message);
         }}
         onMediaDeviceFailure={(failure) => {
@@ -3623,8 +3736,19 @@ function RoomPageInner() {
           if (failure === MediaDeviceFailure.NotFound) {
             return;
           }
+          if (
+            failure === MediaDeviceFailure.PermissionDenied ||
+            String(failure ?? "")
+              .toLowerCase()
+              .includes("permission")
+          ) {
+            setLiveKitError(
+              "Mic/Camera blocked — close any floating bubbles/overlays or allow permissions in Chrome's address bar."
+            );
+            return;
+          }
           setLiveKitError(
-            `Media device error (${failure ?? "permission"}). Check browser permissions if you want to use mic or camera.`
+            `Media device error (${failure ?? "unknown"}). Check browser permissions if you want to use mic or camera.`
           );
         }}
         options={{
@@ -3663,6 +3787,7 @@ function RoomPageInner() {
           hasLiveKit={true}
           liveKitError={liveKitError}
           onDismissLiveKitError={() => setLiveKitError(null)}
+          onReportMediaError={setLiveKitError}
           onlineCount={onlineCount}
           onOnlineCountChange={setOnlineCount}
           onIdleDisconnect={handleIdleDisconnect}

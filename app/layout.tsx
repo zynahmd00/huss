@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter, Plus_Jakarta_Sans } from "next/font/google";
 import "@livekit/components-styles";
 import "./globals.css";
@@ -14,10 +14,51 @@ const inter = Inter({
   subsets: ["latin"],
 });
 
+export const viewport: Viewport = {
+  themeColor: "#09090b",
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+};
+
+const SITE_URL =
+  process.env.NEXT_PUBLIC_SITE_URL || "https://huss-six.vercel.app";
+
 export const metadata: Metadata = {
-  title: "huss. — Private Watch Party & Virtual Hangout",
+  metadataBase: new URL(SITE_URL),
+  title: {
+    default: "Huss — Watch Together",
+    template: "%s | Huss",
+  },
   description:
-    "Synchronized watch parties, 1080p screen sharing, voice, and video hangouts in private rooms.",
+    "Watch YouTube, direct links, local files, or shared screens together in real time with voice and video chat.",
+  applicationName: "Huss",
+  icons: {
+    apple: "/icons/apple-touch-icon.png",
+  },
+  openGraph: {
+    type: "website",
+    siteName: "Huss",
+    url: "/",
+    title: "Huss — Watch Together",
+    description:
+      "Watch YouTube, direct links, local files, or shared screens together in real time with voice and video chat.",
+    images: [
+      {
+        url: "/opengraph-image",
+        width: 1200,
+        height: 630,
+        alt: "Huss — Watch Together in Sync",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Huss — Watch Together",
+    description:
+      "Watch YouTube, direct links, local files, or shared screens together in real time with voice and video chat.",
+    images: ["/opengraph-image"],
+  },
 };
 
 export default function RootLayout({
