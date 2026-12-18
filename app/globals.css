@@ -212,102 +212,261 @@ html[data-skip-splash="1"] #huss-splash {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .huss-splash-dot,
-  .huss-splash-ripple {
+  .huss-prism-dot {
     transform-box: fill-box;
     transform-origin: center;
   }
 
-  .huss-splash-overlay {
-    animation: huss-splash-exit 370ms cubic-bezier(0.22, 1, 0.36, 1) 950ms both;
+  .huss-prism-overlay {
+    animation: huss-prism-exit 350ms cubic-bezier(0.22, 1, 0.36, 1) 2300ms both;
   }
 
-  .huss-splash-glow {
-    animation: huss-glow-bloom 650ms ease-out 0ms both;
+  .huss-prism-squircle-shell {
+    animation: huss-squircle-lifecycle 1220ms cubic-bezier(0.22, 1, 0.36, 1) 0ms both;
   }
 
-  .huss-splash-dot {
-    animation: huss-dot-pop 530ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+  .huss-prism-ring-spin {
+    animation: huss-ring-rotate 1220ms linear 0ms both;
   }
 
-  .huss-splash-ripple {
-    animation: huss-dot-ripple 530ms cubic-bezier(0.16, 1, 0.3, 1) 120ms both;
+  .huss-prism-specular-spin {
+    animation: huss-specular-rotate 1220ms ease-out 0ms both;
   }
 
-  .huss-splash-mark {
-    animation: huss-mark-settle 520ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
+  .huss-prism-mark-wrap {
+    animation: huss-mark-collapse 1250ms cubic-bezier(0.22, 1, 0.36, 1) 0ms both;
   }
 
-  .huss-splash-wordmark {
-    animation: huss-wordmark-in 520ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
+  .huss-prism-ghost-left {
+    animation: huss-ghost-left-settle 800ms cubic-bezier(0.16, 1, 0.3, 1) 0ms both;
+  }
+
+  .huss-prism-ghost-right {
+    animation: huss-ghost-right-settle 800ms cubic-bezier(0.16, 1, 0.3, 1) 0ms both;
+  }
+
+  .huss-prism-orb {
+    animation: huss-orb-envelope 1150ms cubic-bezier(0.22, 1, 0.36, 1) 900ms both;
+  }
+
+  .huss-lockup-main {
+    animation: huss-lockup-reveal 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+  }
+
+  .huss-lockup-trail-left {
+    animation: huss-trail-left 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+  }
+
+  .huss-lockup-trail-right {
+    animation: huss-trail-right 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+  }
+
+  .huss-flare-left {
+    animation: huss-flare-in-left 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
+  }
+
+  .huss-flare-right {
+    animation: huss-flare-in-right 800ms cubic-bezier(0.16, 1, 0.3, 1) 1250ms both;
   }
 }
 
-@keyframes huss-glow-bloom {
+@keyframes huss-squircle-lifecycle {
   0% {
-    opacity: 0;
-    transform: scale(0.85);
+    opacity: 1;
+    transform: scale(1.24);
   }
-  100% {
+  45% {
     opacity: 1;
     transform: scale(1);
   }
-}
-
-@keyframes huss-dot-pop {
-  0% {
+  74% {
+    opacity: 1;
     transform: scale(1);
   }
-  38% {
-    transform: scale(1.38);
+  100% {
+    opacity: 0;
+    transform: scale(0.72);
+  }
+}
+
+@keyframes huss-ring-rotate {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(140deg);
+  }
+}
+
+@keyframes huss-specular-rotate {
+  0% {
+    transform: rotate(-20deg);
+  }
+  100% {
+    transform: rotate(40deg);
+  }
+}
+
+@keyframes huss-mark-collapse {
+  0% {
+    opacity: 1;
+    transform: scale(1.24);
+    filter: blur(0px);
+  }
+  44% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  72% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  92% {
+    opacity: 0.7;
+    transform: scale(0.32);
+    filter: blur(3px);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.22);
+    filter: blur(5px);
+  }
+}
+
+@keyframes huss-ghost-left-settle {
+  0% {
+    opacity: 0.75;
+    transform: translateX(-11px) scale(1.03);
+    filter: blur(1.5px);
   }
   65% {
-    transform: scale(0.95);
-  }
-  84% {
-    transform: scale(1.06);
-  }
-  100% {
-    transform: scale(1);
-  }
-}
-
-@keyframes huss-dot-ripple {
-  0% {
-    opacity: 0;
-    transform: scale(1);
-  }
-  8% {
-    opacity: 0.65;
-    transform: scale(1);
+    opacity: 0.35;
+    transform: translateX(-3px) scale(1.01);
+    filter: blur(0.8px);
   }
   100% {
     opacity: 0;
-    transform: scale(4.8);
+    transform: translateX(0) scale(1);
+    filter: blur(0px);
   }
 }
 
-@keyframes huss-mark-settle {
+@keyframes huss-ghost-right-settle {
   0% {
-    transform: translateY(0);
+    opacity: 0.75;
+    transform: translateX(11px) scale(1.03);
+    filter: blur(1.5px);
+  }
+  65% {
+    opacity: 0.35;
+    transform: translateX(3px) scale(1.01);
+    filter: blur(0.8px);
   }
   100% {
-    transform: translateY(-8px);
+    opacity: 0;
+    transform: translateX(0) scale(1);
+    filter: blur(0px);
   }
 }
 
-@keyframes huss-wordmark-in {
+@keyframes huss-orb-envelope {
   0% {
     opacity: 0;
-    transform: translateY(10px);
+    transform: scale(0.42);
   }
-  100% {
+  26% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  35% {
     opacity: 0.92;
-    transform: translateY(0);
+    transform: scaleX(0.45) scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(2.8) scaleY(0.55);
   }
 }
 
-@keyframes huss-splash-exit {
+@keyframes huss-lockup-reveal {
+  0% {
+    opacity: 0;
+    clip-path: inset(0 46% 0 46%);
+    transform: scaleX(1.18);
+  }
+  16% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    clip-path: inset(0 0% 0 0%);
+    transform: scaleX(1);
+  }
+}
+
+@keyframes huss-trail-left {
+  0% {
+    opacity: 0;
+    transform: translateX(-18px) scaleX(1.26);
+    filter: blur(3px);
+  }
+  22% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(0) scaleX(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes huss-trail-right {
+  0% {
+    opacity: 0;
+    transform: translateX(18px) scaleX(1.26);
+    filter: blur(3px);
+  }
+  22% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(0) scaleX(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes huss-flare-in-left {
+  0% {
+    opacity: 0;
+    transform: translateX(-42px) scaleX(1.6) scaleY(1.2);
+  }
+  30% {
+    opacity: 0.75;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(0) scaleX(0.4) scaleY(0.6);
+  }
+}
+
+@keyframes huss-flare-in-right {
+  0% {
+    opacity: 0;
+    transform: translateX(42px) scaleX(1.6) scaleY(1.2);
+  }
+  30% {
+    opacity: 0.75;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(0) scaleX(0.4) scaleY(0.6);
+  }
+}
+
+@keyframes huss-prism-exit {
   0% {
     opacity: 1;
     transform: scale(1);
@@ -318,7 +477,7 @@ html[data-skip-splash="1"] #huss-splash {
   }
   100% {
     opacity: 0;
-    transform: scale(1.04);
+    transform: scale(1.035);
     pointer-events: none;
   }
 }
