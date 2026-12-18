@@ -58,6 +58,12 @@ export interface SeenPayload {
   seenAt: number;
 }
 
+export interface TypingPayload {
+  senderId: string;
+  name: string;
+  isTyping: boolean;
+}
+
 export type ChatStatus = "connected" | "connecting" | "error" | "unconfigured";
 
 export interface UseRoomChatOptions {
@@ -79,10 +85,13 @@ export interface UseRoomChatResult {
   clientId: string;
   messages: ChatMessage[];
   seenBy: Record<string, SeenReceipt>;
+  typingUsers: Record<string, string>;
   status: ChatStatus;
   chatError: string | null;
   sendMessage: (input: SendChatMessageInput) => void;
   toggleReaction: (messageId: string, emoji: string) => void;
+  notifyTyping: (value: string) => void;
+  stopTyping: () => void;
 }
 
 const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -286,6 +295,7 @@ export function useRoomChat({
 }: UseRoomChatOptions): UseRoomChatResult {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [seenBy, setSeenBy] = useState<Record<string, SeenReceipt>>({});
+  const [typingUsers, setTypingUsers] = useState<Record<string, string>>({});
   const [status, setStatus] = useState<ChatStatus>(() =>
     isSupabaseConfigured() ? "connecting" : "unconfigured"
   );
@@ -295,11 +305,22 @@ export function useRoomChat({
   const messagesRef = useRef<ChatMessage[]>(messages);
   const seenByRef = useRef<Record<string, SeenReceipt>>(seenBy);
   const statusRef = useRef<ChatStatus>(status);
+  const usernameRef = useRef(username);
   const hasHydratedRef = useRef(false);
   const lastSentSeenIdRef = useRef<string | null>(null);
   const seenDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentRef = useRef<number>(0);
+  const stopTypingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isCurrentlyTypingRef = useRef<boolean>(false);
+  const typingExpiryTimersRef = useRef<
+    Map<string, ReturnType<typeof setTimeout>>
+  >(new Map());
   const onIncomingMessageRef = useRef(onIncomingMessage);
   const onOnlineCountChangeRef = useRef(onOnlineCountChange);
+
+  useEffect(() => {
+    usernameRef.current = username;
+  }, [username]);
 
   useEffect(() => {
     onIncomingMessageRef.current = onIncomingMessage;
@@ -434,10 +455,27 @@ export function useRoomChat({
       onOnlineCountChangeRef.current?.(Math.max(1, count));
     };
 
+    const clearSenderTyping = (senderId: string) => {
+      const existingTimer = typingExpiryTimersRef.current.get(senderId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        typingExpiryTimersRef.current.delete(senderId);
+      }
+      setTypingUsers((prev) => {
+        if (!(senderId in prev)) return prev;
+        const next = { ...prev };
+        delete next[senderId];
+        return next;
+      });
+    };
+
     channel
       .on("broadcast", { event: "chat-message" }, ({ payload }) => {
         const msg = payload as ChatMessage;
         if (!msg?.id) return;
+        if (msg.senderId && msg.senderId !== clientId) {
+          clearSenderTyping(msg.senderId);
+        }
         setMessages((prev) => {
           if (prev.some((m) => m.id === msg.id)) return prev;
           return [...prev, msg];
@@ -451,6 +489,49 @@ export function useRoomChat({
             hasImage: Boolean(msg.imageUrl),
           });
         }
+      })
+      .on("broadcast", { event: "typing" }, ({ payload }) => {
+        const data = payload as Partial<TypingPayload> | undefined;
+        if (
+          !data ||
+          typeof data.senderId !== "string" ||
+          !data.senderId ||
+          typeof data.isTyping !== "boolean"
+        ) {
+          return;
+        }
+        if (data.senderId === clientId) return;
+
+        if (!data.isTyping) {
+          clearSenderTyping(data.senderId);
+          return;
+        }
+
+        const safeName =
+          typeof data.name === "string" && data.name.trim().length > 0
+            ? data.name.trim()
+            : "Guest";
+
+        const prevTimer = typingExpiryTimersRef.current.get(data.senderId);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+        }
+        const expiryTimer = setTimeout(() => {
+          typingExpiryTimersRef.current.delete(data.senderId!);
+          setTypingUsers((prev) => {
+            if (!(data.senderId! in prev)) return prev;
+            const next = { ...prev };
+            delete next[data.senderId!];
+            return next;
+          });
+        }, 5000);
+        typingExpiryTimersRef.current.set(data.senderId, expiryTimer);
+
+        setTypingUsers((prev) =>
+          prev[data.senderId!] === safeName
+            ? prev
+            : { ...prev, [data.senderId!]: safeName }
+        );
       })
       .on("broadcast", { event: "chat-reaction" }, ({ payload }) => {
         const data = payload as ReactionPayload;
@@ -572,15 +653,112 @@ export function useRoomChat({
       });
 
     channelRef.current = channel;
+    const expiryTimers = typingExpiryTimersRef.current;
 
     return () => {
+      if (stopTypingTimeoutRef.current) {
+        clearTimeout(stopTypingTimeoutRef.current);
+        stopTypingTimeoutRef.current = null;
+      }
+      if (isCurrentlyTypingRef.current && statusRef.current === "connected") {
+        isCurrentlyTypingRef.current = false;
+        try {
+          void channel
+            .send({
+              type: "broadcast",
+              event: "typing",
+              payload: {
+                senderId: clientId,
+                name: usernameRef.current || "Guest",
+                isTyping: false,
+              } satisfies TypingPayload,
+            })
+            .catch(() => {});
+        } catch {
+          // Ignore send failures on teardown
+        }
+      } else {
+        isCurrentlyTypingRef.current = false;
+      }
+      for (const timer of expiryTimers.values()) {
+        clearTimeout(timer);
+      }
+      expiryTimers.clear();
+      setTypingUsers({});
       channelRef.current = null;
       void supabase.removeChannel(channel);
     };
   }, [roomId, username, avatar, clientId]);
 
+  const sendTypingBroadcast = useCallback(
+    (isTyping: boolean) => {
+      const ch = channelRef.current;
+      if (!ch || statusRef.current !== "connected") return;
+      try {
+        void ch
+          .send({
+            type: "broadcast",
+            event: "typing",
+            payload: {
+              senderId: clientId,
+              name: usernameRef.current || "Guest",
+              isTyping,
+            } satisfies TypingPayload,
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore typing broadcast failures silently
+      }
+    },
+    [clientId]
+  );
+
+  const stopTyping = useCallback(() => {
+    if (stopTypingTimeoutRef.current) {
+      clearTimeout(stopTypingTimeoutRef.current);
+      stopTypingTimeoutRef.current = null;
+    }
+    if (isCurrentlyTypingRef.current) {
+      isCurrentlyTypingRef.current = false;
+      sendTypingBroadcast(false);
+    }
+  }, [sendTypingBroadcast]);
+
+  const notifyTyping = useCallback(
+    (value: string) => {
+      if (value.trim().length === 0) {
+        stopTyping();
+        return;
+      }
+
+      const now = Date.now();
+      if (
+        !isCurrentlyTypingRef.current ||
+        now - lastTypingSentRef.current > 2000
+      ) {
+        sendTypingBroadcast(true);
+        isCurrentlyTypingRef.current = true;
+        lastTypingSentRef.current = now;
+      }
+
+      if (stopTypingTimeoutRef.current) {
+        clearTimeout(stopTypingTimeoutRef.current);
+      }
+      stopTypingTimeoutRef.current = setTimeout(() => {
+        stopTypingTimeoutRef.current = null;
+        if (isCurrentlyTypingRef.current) {
+          isCurrentlyTypingRef.current = false;
+          sendTypingBroadcast(false);
+        }
+      }, 3500);
+    },
+    [sendTypingBroadcast, stopTyping]
+  );
+
   const sendMessage = useCallback(
     ({ text, imageUrl, replyTo }: SendChatMessageInput) => {
+      stopTyping();
+
       const msg: ChatMessage = {
         id:
           typeof crypto !== "undefined" &&
@@ -609,7 +787,7 @@ export function useRoomChat({
         });
       }
     },
-    [username, clientId, avatar]
+    [username, clientId, avatar, stopTyping]
   );
 
   const toggleReaction = useCallback(
@@ -652,9 +830,12 @@ export function useRoomChat({
     clientId,
     messages,
     seenBy,
+    typingUsers,
     status,
     chatError,
     sendMessage,
     toggleReaction,
+    notifyTyping,
+    stopTyping,
   };
 }

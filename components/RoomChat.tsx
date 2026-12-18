@@ -122,6 +122,15 @@ interface ChatComposerProps {
   replyingTo: ReplyQuote | null;
   onCancelReply: () => void;
   onSend: (payload: { text: string; imageUrl?: string }) => void;
+  onTypingChange: (value: string) => void;
+  onStopTyping: () => void;
+}
+
+function formatTypingLabel(names: string[]): string {
+  if (names.length === 0) return "";
+  if (names.length === 1) return `${names[0]} is typing`;
+  if (names.length === 2) return `${names[0]} and ${names[1]} are typing`;
+  return `${names[0]}, ${names[1]} and ${names.length - 2} more typing`;
 }
 
 /**
@@ -132,6 +141,8 @@ const ChatComposer = memo(function ChatComposer({
   replyingTo,
   onCancelReply,
   onSend,
+  onTypingChange,
+  onStopTyping,
 }: ChatComposerProps) {
   const [inputKey, setInputKey] = useState(0);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -149,6 +160,12 @@ const ChatComposer = memo(function ChatComposer({
       inputRef.current?.focus({ preventScroll: true });
     }
   }, [replyingTo]);
+
+  useEffect(() => {
+    return () => {
+      onStopTyping();
+    };
+  }, [onStopTyping]);
 
   useEffect(() => {
     if (!showEmojiPicker) return;
@@ -231,6 +248,7 @@ const ChatComposer = memo(function ChatComposer({
       inputEl.setSelectionRange(nextPos, nextPos);
     }
     inputEl.focus({ preventScroll: true });
+    onTypingChange(inputEl.value);
   };
 
   return (
@@ -377,12 +395,16 @@ const ChatComposer = memo(function ChatComposer({
               onInput={(e) => {
                 if (Date.now() < clearGuardUntilRef.current) {
                   e.currentTarget.value = "";
+                  return;
                 }
+                onTypingChange(e.currentTarget.value);
               }}
               onCompositionEnd={(e) => {
                 if (Date.now() < clearGuardUntilRef.current) {
                   e.currentTarget.value = "";
+                  return;
                 }
+                onTypingChange(e.currentTarget.value);
               }}
               onKeyDown={(e) => {
                 if (
@@ -432,11 +454,17 @@ const RoomChat = memo(function RoomChat({
     clientId,
     messages,
     seenBy,
+    typingUsers,
     status,
     chatError,
     sendMessage,
     toggleReaction,
+    notifyTyping,
+    stopTyping,
   } = chat;
+
+  const typingNames = Object.values(typingUsers);
+  const typingLabel = formatTypingLabel(typingNames);
 
   const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
   const [activeReactionPicker, setActiveReactionPicker] = useState<{
@@ -846,10 +874,35 @@ const RoomChat = memo(function RoomChat({
       </div>
 
       {/* Isolated Uncontrolled Chat Composer */}
+      <div
+        aria-live="polite"
+        className={`flex min-h-[20px] shrink-0 items-center gap-1.5 overflow-hidden px-3 transition-opacity duration-200 ${
+          typingLabel ? "opacity-100" : "pointer-events-none opacity-0"
+        }`}
+      >
+        {typingLabel && (
+          <>
+            <span
+              className="inline-flex shrink-0 items-center gap-0.5"
+              aria-hidden="true"
+            >
+              <span className="h-1 w-1 animate-bounce rounded-full bg-[var(--huss-accent-light)] [animation-delay:0ms] motion-reduce:animate-none" />
+              <span className="h-1 w-1 animate-bounce rounded-full bg-[var(--huss-accent-light)] [animation-delay:150ms] motion-reduce:animate-none" />
+              <span className="h-1 w-1 animate-bounce rounded-full bg-[var(--huss-accent-light)] [animation-delay:300ms] motion-reduce:animate-none" />
+            </span>
+            <span className="truncate text-[11px] text-zinc-400">
+              {typingLabel}
+            </span>
+          </>
+        )}
+      </div>
+
       <ChatComposer
         replyingTo={replyingTo}
         onCancelReply={handleCancelReply}
         onSend={handleComposerSend}
+        onTypingChange={notifyTyping}
+        onStopTyping={stopTyping}
       />
 
       {/* Viewport-Clamped Quick Reaction Portal */}
