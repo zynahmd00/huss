@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Inter, Plus_Jakarta_Sans } from "next/font/google";
 import "@livekit/components-styles";
 import "./globals.css";
+import ServiceWorkerRegister from "@/components/ServiceWorkerRegister";
 
 const plusJakartaSans = Plus_Jakarta_Sans({
   variable: "--font-heading",
@@ -34,7 +35,19 @@ export const metadata: Metadata = {
     "Watch YouTube, direct links, local files, or shared screens together in real time with voice and video chat.",
   applicationName: "Huss",
   icons: {
-    apple: "/icons/apple-touch-icon.png",
+    icon: [
+      { url: "/icons/icon-32.png", sizes: "32x32", type: "image/png" },
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/brand/huss-mark.svg", type: "image/svg+xml" },
+    ],
+    shortcut: ["/icons/icon-32.png"],
+    apple: [
+      {
+        url: "/icons/apple-touch-icon.png",
+        sizes: "180x180",
+        type: "image/png",
+      },
+    ],
   },
   openGraph: {
     type: "website",
@@ -83,6 +96,7 @@ export default function RootLayout({
         suppressHydrationWarning
         className="min-h-full flex flex-col bg-[var(--huss-bg)] text-zinc-100 selection:bg-amber-500/30 selection:text-amber-200"
       >
+        <ServiceWorkerRegister />
         {children}
       </body>
     </html>
