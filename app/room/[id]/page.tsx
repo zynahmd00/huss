@@ -80,7 +80,10 @@ import SyncedPlayer, {
 } from "@/components/SyncedPlayer";
 import RoomChat from "@/components/RoomChat";
 import FullscreenChatOverlay from "@/components/FullscreenChatOverlay";
-import LocalFilePlayer from "@/components/LocalFilePlayer";
+import LocalFilePlayer, {
+  type LocalFileBroadcastState,
+  type LocalFilePlayerHandle,
+} from "@/components/LocalFilePlayer";
 import ProfileModal from "@/components/ProfileModal";
 import ScreenShareQualityPopover from "@/components/ScreenShareQualityPopover";
 import { useRoomChat, type IncomingChatToast } from "@/hooks/useRoomChat";
@@ -104,7 +107,9 @@ import {
   getDegradationPreference,
   getPresetEncoding,
   getResolutionPreset,
+  loadLocalFileStreamSettings,
   loadScreenShareSettings,
+  saveLocalFileStreamSettings,
   saveScreenShareSettings,
   type ScreenAudioBitrate,
   type ScreenCodec,
@@ -205,15 +210,12 @@ function ScreenShareStage({
   }, [activeTrack]);
 
   if (activeTrack && isTrackReference(activeTrack)) {
-    const objectFitClass =
-      zoomMode === "fill" ? "object-cover" : "object-contain";
-    const videoStyle =
-      zoomMode === "cinema"
-        ? {
-            transform: `scale(${cinemaScale})`,
-            transformOrigin: "center center",
-          }
-        : undefined;
+    const videoStyle = {
+      objectFit: zoomMode === "fill" ? ("cover" as const) : ("contain" as const),
+      transform:
+        zoomMode === "cinema" ? `scale(${cinemaScale})` : undefined,
+      transformOrigin: "center center",
+    };
 
     return (
       <div
@@ -229,13 +231,17 @@ function ScreenShareStage({
           }
         }}
         className={`huss-screen-surface relative flex w-full items-center justify-center overflow-hidden bg-black p-0 ${
-          isFullscreen ? "h-full" : "aspect-video lg:aspect-auto lg:h-full"
+          isFullscreen
+            ? "huss-fs-fill-wrap h-full"
+            : "aspect-video lg:aspect-auto lg:h-full"
         }`}
       >
         <VideoTrack
           trackRef={activeTrack}
           style={videoStyle}
-          className={`h-full w-full transition-transform duration-150 ${objectFitClass}`}
+          className={`h-full w-full transition-transform duration-150 ${
+            isFullscreen ? "huss-fs-video" : ""
+          }`}
         />
         {!isHost && (viewerResLabel || fallbackBadgeLabel) && (
           <div
@@ -875,20 +881,30 @@ function formatMediaError(err: unknown, deviceLabel: string): string {
 
 function MediaControlBar({
   isHost,
+  stageMode = "link",
   onLeave,
   isTheaterMode,
   onToggleTheaterMode,
   supportsScreenShare = true,
   onReportError,
   onScreenQualityLabelChange,
+  localFileSettings = DEFAULT_SCREEN_SHARE_SETTINGS,
+  localFileBroadcastState,
+  onChangeLocalFileSettings,
+  onRestartLocalFileStream,
 }: {
   isHost: boolean;
+  stageMode?: StageMode;
   onLeave: () => void;
   isTheaterMode: boolean;
   onToggleTheaterMode: () => void;
   supportsScreenShare?: boolean;
   onReportError?: (msg: string | null) => void;
   onScreenQualityLabelChange?: (label: string) => void;
+  localFileSettings?: ScreenShareSettings;
+  localFileBroadcastState?: LocalFileBroadcastState;
+  onChangeLocalFileSettings?: (next: ScreenShareSettings) => void;
+  onRestartLocalFileStream?: () => void;
 }) {
   const room = useRoomContext();
   const {
@@ -1401,19 +1417,53 @@ function MediaControlBar({
                 {isScreenShareEnabled ? "Stop Share" : "Share Screen"}
               </span>
             </button>
-            <ScreenShareQualityPopover
-              settings={screenSettings}
-              activeCodecWhileSharing={activeCodecWhileSharing}
-              activeAudioBitrateWhileSharing={activeAudioBitrateWhileSharing}
-              activeRedWhileSharing={activeRedWhileSharing}
-              activeSuppressLocalWhileSharing={activeSuppressLocalWhileSharing}
-              isSharing={Boolean(isScreenShareEnabled || activeScreenVideoTrack)}
-              requiresRestartNotice={requiresRestartNotice}
-              videoTrack={activeScreenVideoTrack}
-              audioTrack={activeScreenAudioTrack}
-              onChangeSettings={(next) => void handleChangeScreenSettings(next)}
-              onRestartShare={() => void handleRestartScreenShare()}
-            />
+            {localFileBroadcastState?.isBroadcasting ||
+            (stageMode === "file" &&
+              !isScreenShareEnabled &&
+              !activeScreenVideoTrack) ? (
+              <ScreenShareQualityPopover
+                popoverTitle="Local File Quality"
+                warningText="Needs strong upload speed & source file"
+                showSuppressLocalAudio={false}
+                restartButtonLabel="Apply (restarts stream)"
+                settings={localFileSettings}
+                activeCodecWhileSharing={
+                  localFileBroadcastState?.activeCodec ?? null
+                }
+                activeAudioBitrateWhileSharing={
+                  localFileBroadcastState?.activeAudioBitrate ?? null
+                }
+                activeRedWhileSharing={localFileBroadcastState?.activeRed ?? null}
+                activeSuppressLocalWhileSharing={null}
+                isSharing={Boolean(localFileBroadcastState?.isBroadcasting)}
+                requiresRestartNotice={Boolean(
+                  localFileBroadcastState?.requiresRestart
+                )}
+                videoTrack={localFileBroadcastState?.videoTrack ?? null}
+                audioTrack={localFileBroadcastState?.audioTrack ?? null}
+                onChangeSettings={(next) => onChangeLocalFileSettings?.(next)}
+                onRestartShare={() => onRestartLocalFileStream?.()}
+              />
+            ) : (
+              <ScreenShareQualityPopover
+                popoverTitle="Screen Share Quality"
+                settings={screenSettings}
+                activeCodecWhileSharing={activeCodecWhileSharing}
+                activeAudioBitrateWhileSharing={activeAudioBitrateWhileSharing}
+                activeRedWhileSharing={activeRedWhileSharing}
+                activeSuppressLocalWhileSharing={activeSuppressLocalWhileSharing}
+                isSharing={Boolean(
+                  isScreenShareEnabled || activeScreenVideoTrack
+                )}
+                requiresRestartNotice={requiresRestartNotice}
+                videoTrack={activeScreenVideoTrack}
+                audioTrack={activeScreenAudioTrack}
+                onChangeSettings={(next) =>
+                  void handleChangeScreenSettings(next)
+                }
+                onRestartShare={() => void handleRestartScreenShare()}
+              />
+            )}
           </>
         )}
 
@@ -1535,6 +1585,26 @@ function TheaterContent({
   const [screenZoomMode, setScreenZoomMode] = useState<ScreenZoomMode>("fit");
   const [cinemaScale, setCinemaScale] = useState(1.33);
   const [screenQualityBadge, setScreenQualityBadge] = useState("1080p • 30fps");
+  const [localFileSettings, setLocalFileSettings] =
+    useState<ScreenShareSettings>(DEFAULT_SCREEN_SHARE_SETTINGS);
+  const [localFileBroadcastState, setLocalFileBroadcastState] =
+    useState<LocalFileBroadcastState>({
+      isBroadcasting: false,
+      videoTrack: null,
+      audioTrack: null,
+      activeCodec: null,
+      activeAudioBitrate: null,
+      activeRed: null,
+      requiresRestart: false,
+    });
+
+  useEffect(() => {
+    const loaded = loadLocalFileStreamSettings();
+    const id = window.setTimeout(() => {
+      setLocalFileSettings(loaded);
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, []);
 
   const handleCycleScreenZoom = useCallback(() => {
     setScreenZoomMode((prev) =>
@@ -1587,7 +1657,20 @@ function TheaterContent({
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const linkPlayerRef = useRef<CinemaPlayerHandle | null>(null);
-  const filePlayerRef = useRef<CinemaPlayerHandle | null>(null);
+  const filePlayerRef = useRef<LocalFilePlayerHandle | null>(null);
+
+  const handleChangeLocalFileSettings = useCallback(
+    (next: ScreenShareSettings) => {
+      setLocalFileSettings(next);
+      saveLocalFileStreamSettings(next);
+      filePlayerRef.current?.applyStreamSettings(next);
+    },
+    []
+  );
+
+  const handleRestartLocalFileStream = useCallback(() => {
+    filePlayerRef.current?.restartStream();
+  }, []);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTapZoneRef = useRef<"left" | "center" | "right">("center");
@@ -2932,7 +3015,7 @@ function TheaterContent({
             {stageMode === "screen" && (
               <div
                 className={`relative z-10 w-full ${
-                  isFullscreen ? "h-full" : "lg:h-full"
+                  isFullscreen ? "huss-fs-fill-wrap h-full" : "lg:h-full"
                 }`}
               >
                 {hasLiveKit ? (
@@ -2965,7 +3048,9 @@ function TheaterContent({
             <div
               className={
                 stageMode === "file"
-                  ? `relative z-10 w-full ${isFullscreen ? "h-full" : "lg:h-full"}`
+                  ? `relative z-10 w-full ${
+                      isFullscreen ? "huss-fs-fill-wrap h-full" : "lg:h-full"
+                    }`
                   : "hidden"
               }
             >
@@ -2979,6 +3064,15 @@ function TheaterContent({
                 isFullscreen={isFullscreen}
                 showCenterControls={isFullscreen && showOverlayBar && isHost}
                 centerFlash={centerFlash}
+                streamSettings={localFileSettings}
+                zoomMode={isFullscreen ? screenZoomMode : "fit"}
+                cinemaScale={cinemaScale}
+                qualityBadgeLabel={formatQualityBadgeLabel(
+                  localFileSettings.resolution,
+                  localFileSettings.fps
+                )}
+                onCycleZoom={handleCycleScreenZoom}
+                onBroadcastStateChange={setLocalFileBroadcastState}
                 onCenterTogglePlay={() => {
                   handleTogglePlay();
                   scheduleHideControls(isActivePlaying, 3000);
@@ -3121,7 +3215,8 @@ function TheaterContent({
                     : "pointer-events-none opacity-0"
                 } ${stageMode === "screen" ? "!w-auto" : ""}`}
               >
-                {stageMode === "screen" && isFullscreen && (
+                {(stageMode === "screen" || stageMode === "file") &&
+                  isFullscreen && (
                   <div className="flex shrink-0 items-center gap-1.5">
                     <div className="flex items-center rounded-lg border border-white/10 bg-black/40 p-0.5">
                       {(
@@ -3443,12 +3538,17 @@ function TheaterContent({
             {hasLiveKit ? (
               <MediaControlBar
                 isHost={isHost}
+                stageMode={stageMode}
                 onLeave={onLeave}
                 isTheaterMode={isTheaterMode}
                 onToggleTheaterMode={() => setIsTheaterMode((prev) => !prev)}
                 supportsScreenShare={supportsScreenShare}
                 onReportError={onReportMediaError}
                 onScreenQualityLabelChange={setScreenQualityBadge}
+                localFileSettings={localFileSettings}
+                localFileBroadcastState={localFileBroadcastState}
+                onChangeLocalFileSettings={handleChangeLocalFileSettings}
+                onRestartLocalFileStream={handleRestartLocalFileStream}
               />
             ) : (
               <div className="flex items-center justify-between px-3 py-2 text-xs text-zinc-500 lg:px-0 lg:py-0.5">

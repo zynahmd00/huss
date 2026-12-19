@@ -98,6 +98,10 @@ export const DEFAULT_SCREEN_SHARE_SETTINGS: ScreenShareSettings = {
 
 export const SCREEN_SHARE_STREAM_NAME = "huss-screen-share";
 export const SCREEN_SHARE_SETTINGS_STORAGE_KEY = "huss_screen_share_settings";
+export const LOCAL_FILE_STREAM_NAME = "huss-local-file-stream";
+export const LOCAL_FILE_SETTINGS_STORAGE_KEY = "huss_local_file_stream_settings";
+export const LOCAL_FILE_VIDEO_NAME = "local-file-video";
+export const LOCAL_FILE_AUDIO_NAME = "local-file-audio";
 
 export function getResolutionPreset(
   id: ScreenResolutionId
@@ -257,4 +261,103 @@ export function formatQualityBadgeLabel(
 ): string {
   const preset = getResolutionPreset(resolution);
   return `${preset.shortLabel} • ${fps}fps`;
+}
+
+export function loadLocalFileStreamSettings(): ScreenShareSettings {
+  if (typeof window === "undefined") {
+    return DEFAULT_SCREEN_SHARE_SETTINGS;
+  }
+  try {
+    const raw = localStorage.getItem(LOCAL_FILE_SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SCREEN_SHARE_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<ScreenShareSettings>;
+    const validRes = SCREEN_RESOLUTION_PRESETS.some(
+      (p) => p.id === parsed.resolution
+    )
+      ? (parsed.resolution as ScreenResolutionId)
+      : DEFAULT_SCREEN_SHARE_SETTINGS.resolution;
+    const validFps: ScreenFps = parsed.fps === 60 ? 60 : 30;
+    const validMode: ScreenContentMode =
+      parsed.mode === "text" ? "text" : "movie";
+    const validCodec: ScreenCodec =
+      parsed.codec === "vp8" || parsed.codec === "vp9" ? parsed.codec : "h264";
+    const validAudioBitrate: ScreenAudioBitrate =
+      parsed.audioBitrate === 192_000 ? 192_000 : 128_000;
+
+    return {
+      resolution: validRes,
+      fps: validFps,
+      mode: validMode,
+      codec: validCodec,
+      audioBitrate: validAudioBitrate,
+      red: typeof parsed.red === "boolean" ? parsed.red : true,
+      suppressLocalAudioPlayback: false,
+    };
+  } catch {
+    return DEFAULT_SCREEN_SHARE_SETTINGS;
+  }
+}
+
+export function saveLocalFileStreamSettings(
+  settings: ScreenShareSettings
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(
+      LOCAL_FILE_SETTINGS_STORAGE_KEY,
+      JSON.stringify(settings)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function computeLocalFileCanvasSize(
+  srcW: number,
+  srcH: number,
+  resolution: ScreenResolutionId
+): { w: number; h: number } {
+  const preset = getResolutionPreset(resolution);
+  const safeW = srcW || preset.width;
+  const safeH = srcH || preset.height;
+  // Never upscale below-resolution source files
+  const scale = Math.min(1, preset.width / safeW, preset.height / safeH);
+  return {
+    w: Math.max(2, Math.floor((safeW * scale) / 2) * 2),
+    h: Math.max(2, Math.floor((safeH * scale) / 2) * 2),
+  };
+}
+
+export function buildLocalFileVideoPublishOptions(
+  settings: ScreenShareSettings
+): TrackPublishOptions {
+  const encoding = getPresetEncoding(settings);
+  // Local File publishes as Track.Source.Unknown, so livekit-client reads videoEncoding
+  return {
+    name: LOCAL_FILE_VIDEO_NAME,
+    source: Track.Source.Unknown,
+    stream: LOCAL_FILE_STREAM_NAME,
+    simulcast: false,
+    videoCodec: settings.codec as VideoCodec,
+    backupCodec: false,
+    videoEncoding: encoding,
+    degradationPreference: getDegradationPreference(settings),
+  };
+}
+
+export function buildLocalFileAudioPublishOptions(
+  settings: ScreenShareSettings
+): TrackPublishOptions {
+  return {
+    name: LOCAL_FILE_AUDIO_NAME,
+    source: Track.Source.Unknown,
+    stream: LOCAL_FILE_STREAM_NAME,
+    audioPreset: {
+      ...AudioPresets.musicHighQualityStereo,
+      maxBitrate: settings.audioBitrate,
+    },
+    forceStereo: true,
+    dtx: false,
+    red: settings.red,
+  };
 }

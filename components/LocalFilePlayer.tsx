@@ -12,12 +12,13 @@ import { createPortal } from "react-dom";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
   ConnectionState,
+  LocalAudioTrack,
   LocalTrackPublication,
+  LocalVideoTrack,
   RemoteAudioTrack,
   RemoteTrack,
   Room,
   RoomEvent,
-  Track,
 } from "livekit-client";
 import {
   getSupabaseClient,
@@ -31,6 +32,20 @@ import type {
   SubtitleCue,
   SubtitleTrackInfo,
 } from "@/lib/mediaTracks";
+import {
+  DEFAULT_SCREEN_SHARE_SETTINGS,
+  buildLocalFileAudioPublishOptions,
+  buildLocalFileVideoPublishOptions,
+  computeLocalFileCanvasSize,
+  getContentHint,
+  getDegradationPreference,
+  getPresetEncoding,
+  getResolutionPreset,
+  type ScreenAudioBitrate,
+  type ScreenCodec,
+  type ScreenShareSettings,
+  type ScreenZoomMode,
+} from "@/lib/screenShareConfig";
 import {
   AlertCircle,
   AudioLines,
@@ -63,6 +78,21 @@ interface FileSyncPayload {
   senderId: string;
 }
 
+export interface LocalFileBroadcastState {
+  isBroadcasting: boolean;
+  videoTrack: LocalVideoTrack | null;
+  audioTrack: LocalAudioTrack | null;
+  activeCodec: ScreenCodec | null;
+  activeAudioBitrate: ScreenAudioBitrate | null;
+  activeRed: boolean | null;
+  requiresRestart: boolean;
+}
+
+export interface LocalFilePlayerHandle extends CinemaPlayerHandle {
+  applyStreamSettings: (next: ScreenShareSettings) => void;
+  restartStream: () => void;
+}
+
 interface LocalFilePlayerProps {
   roomId: string;
   username: string;
@@ -72,6 +102,12 @@ interface LocalFilePlayerProps {
   isFullscreen?: boolean;
   showCenterControls?: boolean;
   centerFlash?: "play" | "pause" | null;
+  streamSettings?: ScreenShareSettings;
+  zoomMode?: ScreenZoomMode;
+  cinemaScale?: number;
+  qualityBadgeLabel?: string;
+  onCycleZoom?: () => void;
+  onBroadcastStateChange?: (state: LocalFileBroadcastState) => void;
   onCenterTogglePlay?: () => void;
   onPlayingChange?: (playing: boolean) => void;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
@@ -79,32 +115,6 @@ interface LocalFilePlayerProps {
 
 interface WebKitVideoElement extends HTMLVideoElement {
   webkitAudioDecodedByteCount?: number;
-}
-
-type StreamQuality = "540p" | "720p" | "1080p";
-
-const QUALITY_CONFIG: Record<
-  StreamQuality,
-  { maxW: number; maxH: number; maxBitrate: number }
-> = {
-  "540p": { maxW: 960, maxH: 540, maxBitrate: 1_100_000 },
-  "720p": { maxW: 1280, maxH: 720, maxBitrate: 2_000_000 },
-  "1080p": { maxW: 1920, maxH: 1080, maxBitrate: 3_800_000 },
-};
-
-function computeAspectFittedSize(
-  srcW: number,
-  srcH: number,
-  quality: StreamQuality
-): { w: number; h: number } {
-  const { maxW, maxH } = QUALITY_CONFIG[quality];
-  const safeW = srcW || maxW;
-  const safeH = srcH || maxH;
-  const scale = Math.min(1, maxW / safeW, maxH / safeH);
-  return {
-    w: Math.max(2, Math.floor((safeW * scale) / 2) * 2),
-    h: Math.max(2, Math.floor((safeH * scale) / 2) * 2),
-  };
 }
 
 interface SharedAudioPipeline {
@@ -266,7 +276,7 @@ function formatLangLabel(lang: string): string {
   return LANG_LABEL_MAP[lang.toLowerCase()] ?? lang.toUpperCase();
 }
 
-const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
+const LocalFilePlayer = forwardRef<LocalFilePlayerHandle, LocalFilePlayerProps>(
   function LocalFilePlayer(
     {
       roomId,
@@ -277,6 +287,12 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       isFullscreen = false,
       showCenterControls = false,
       centerFlash = null,
+      streamSettings = DEFAULT_SCREEN_SHARE_SETTINGS,
+      zoomMode = "fit",
+      cinemaScale = 1.33,
+      qualityBadgeLabel,
+      onCycleZoom,
+      onBroadcastStateChange,
       onCenterTogglePlay,
       onPlayingChange,
       onTimeUpdate,
@@ -304,6 +320,21 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const lastDrawnCueRef = useRef<string>("");
     const isPublishingRef = useRef(false);
 
+    const lastTapZoomRef = useRef(0);
+    const streamSettingsRef = useRef<ScreenShareSettings>(streamSettings);
+    const activeVideoPubTrackRef = useRef<LocalVideoTrack | null>(null);
+    const activeAudioPubTrackRef = useRef<LocalAudioTrack | null>(null);
+    const activeMetaRef = useRef<{
+      codec: ScreenCodec | null;
+      audioBitrate: ScreenAudioBitrate | null;
+      red: boolean | null;
+      requiresRestart: boolean;
+    }>({ codec: null, audioBitrate: null, red: null, requiresRestart: false });
+
+    useEffect(() => {
+      streamSettingsRef.current = streamSettings;
+    }, [streamSettings]);
+
     const [clientId] = useState<string>(() =>
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
@@ -317,7 +348,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
     const [isBroadcasting, setIsBroadcasting] = useState(false);
     const [isHostTabHiddenWarning, setIsHostTabHiddenWarning] = useState(false);
     const [isPipActive, setIsPipActive] = useState(false);
-    const [streamQuality, setStreamQuality] = useState<StreamQuality>("540p");
     const [autoplayBlocked, setAutoplayBlocked] = useState(false);
     const [isTranscoding, setIsTranscoding] = useState(false);
     const [audioFixProgress, setAudioFixProgress] = useState(0);
@@ -326,7 +356,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       codec: string;
     } | null>(null);
     const [audioReadyBanner, setAudioReadyBanner] = useState(false);
-    const [mobile1080pHint, setMobile1080pHint] = useState<string | null>(null);
     const [mobileLargeFileHint, setMobileLargeFileHint] = useState<
       string | null
     >(null);
@@ -797,12 +826,29 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
       }
       canvasCtxRef.current = null;
 
+      activeVideoPubTrackRef.current = null;
+      activeAudioPubTrackRef.current = null;
+      activeMetaRef.current = {
+        codec: null,
+        audioBitrate: null,
+        red: null,
+        requiresRestart: false,
+      };
       setIsBroadcasting(false);
-    }, [room, stopDrawLoop]);
+      onBroadcastStateChange?.({
+        isBroadcasting: false,
+        videoTrack: null,
+        audioTrack: null,
+        activeCodec: null,
+        activeAudioBitrate: null,
+        activeRed: null,
+        requiresRestart: false,
+      });
+    }, [room, stopDrawLoop, onBroadcastStateChange]);
 
-    // Crash-safe 480p/540p/720p <canvas> (with burned-in subtitles) + Shared MixBus Audio + VP8
+    // Aspect-fitted <canvas> (with burned-in subtitles) + Shared Stereo MixBus Audio + configurable codec
     const startBroadcast = useCallback(
-      async (qualityOverride?: StreamQuality) => {
+      async (settingsOverride?: ScreenShareSettings) => {
         if (
           !room ||
           room.state !== ConnectionState.Connected ||
@@ -823,16 +869,17 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         isPublishingRef.current = true;
         setCodecError(null);
 
-        const activeQuality = qualityOverride ?? streamQuality;
-        const { maxBitrate } = QUALITY_CONFIG[activeQuality];
+        const activeSettings = settingsOverride ?? streamSettingsRef.current;
+        const captureFps = Math.max(24, Math.min(60, activeSettings.fps));
+        const workerIntervalMs = Math.max(16, Math.round(1000 / captureFps));
 
         try {
           await stopBroadcast();
 
-          const { w: targetW, h: targetH } = computeAspectFittedSize(
+          const { w: targetW, h: targetH } = computeLocalFileCanvasSize(
             videoEl.videoWidth,
             videoEl.videoHeight,
-            activeQuality
+            activeSettings.resolution
           );
           targetSizeRef.current = { w: targetW, h: targetH };
 
@@ -849,7 +896,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           canvasRef.current = canvas;
           canvasCtxRef.current = ctx2d;
 
-          const canvasStream = canvas.captureStream(24);
+          const canvasStream = canvas.captureStream(captureFps);
           const videoTrack = canvasStream.getVideoTracks()[0] as
             | (MediaStreamTrack & { requestFrame?: () => void })
             | undefined;
@@ -857,7 +904,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           if (!videoTrack) {
             throw new Error("Failed to capture video track from canvas");
           }
-          videoTrack.contentHint = "motion";
+          videoTrack.contentHint = getContentHint(activeSettings);
           canvasVideoTrackRef.current = videoTrack;
 
           const drawFrame = (force = false) => {
@@ -883,13 +930,13 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
 
           drawFrame(true);
 
-          // Unthrottled Web Worker 24fps (42ms) clock for background tabs when document.hidden is true
+          // Unthrottled Web Worker frame clock for background tabs when document.hidden is true
           const workerCode = `
             let timer = null;
             self.onmessage = (e) => {
               if (e.data === "start") {
                 if (timer) clearInterval(timer);
-                timer = setInterval(() => self.postMessage("tick"), 42);
+                timer = setInterval(() => self.postMessage("tick"), ${workerIntervalMs});
               } else if (e.data === "stop") {
                 if (timer) { clearInterval(timer); timer = null; }
               }
@@ -947,35 +994,42 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           const pubs: LocalTrackPublication[] = [];
           const videoPub = await room.localParticipant.publishTrack(
             videoTrack,
-            {
-              name: LOCAL_FILE_VIDEO_NAME,
-              source: Track.Source.Unknown,
-              simulcast: false,
-              videoCodec: "vp8",
-              degradationPreference: "maintain-framerate",
-              videoEncoding: {
-                maxBitrate,
-                maxFramerate: 24,
-              },
-            }
+            buildLocalFileVideoPublishOptions(activeSettings)
           );
           pubs.push(videoPub);
 
+          let audioPub: LocalTrackPublication | null = null;
           if (audioTrack) {
-            const audioPub = await room.localParticipant.publishTrack(
+            audioPub = await room.localParticipant.publishTrack(
               audioTrack,
-              {
-                name: LOCAL_FILE_AUDIO_NAME,
-                source: Track.Source.Unknown,
-                dtx: false,
-                red: true,
-              }
+              buildLocalFileAudioPublishOptions(activeSettings)
             );
             pubs.push(audioPub);
           }
 
           publishedPubsRef.current = pubs;
+          const vPubTrack =
+            videoPub.track instanceof LocalVideoTrack ? videoPub.track : null;
+          const aPubTrack =
+            audioPub?.track instanceof LocalAudioTrack ? audioPub.track : null;
+          activeVideoPubTrackRef.current = vPubTrack;
+          activeAudioPubTrackRef.current = aPubTrack;
+          activeMetaRef.current = {
+            codec: activeSettings.codec,
+            audioBitrate: activeSettings.audioBitrate,
+            red: activeSettings.red,
+            requiresRestart: false,
+          };
           setIsBroadcasting(true);
+          onBroadcastStateChange?.({
+            isBroadcasting: true,
+            videoTrack: vPubTrack,
+            audioTrack: aPubTrack,
+            activeCodec: activeSettings.codec,
+            activeAudioBitrate: activeSettings.audioBitrate,
+            activeRed: activeSettings.red,
+            requiresRestart: false,
+          });
         } catch (err) {
           console.warn("Failed to broadcast local file stream:", err);
           await stopBroadcast();
@@ -992,9 +1046,9 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
         room,
         objectUrl,
         isActiveMode,
-        streamQuality,
         stopBroadcast,
         ensureSharedAudioPipeline,
+        onBroadcastStateChange,
       ]
     );
 
@@ -1097,8 +1151,100 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
             audioTrack.setVolume(muted ? 0 : volumeRef.current);
           }
         },
+        applyStreamSettings: (next: ScreenShareSettings) => {
+          streamSettingsRef.current = next;
+          const vTrack = activeVideoPubTrackRef.current;
+          if (!vTrack) return;
+
+          const videoEl = videoRef.current;
+          const canvas = canvasRef.current;
+          const ctx2d = canvasCtxRef.current;
+          const preset = getResolutionPreset(next.resolution);
+          const encoding = getPresetEncoding(next);
+          const degradationPreference = getDegradationPreference(next);
+
+          try {
+            if (canvasVideoTrackRef.current) {
+              canvasVideoTrackRef.current.contentHint = getContentHint(next);
+            }
+          } catch {
+            // Ignore
+          }
+
+          if (videoEl && canvas) {
+            const nextSize = computeLocalFileCanvasSize(
+              videoEl.videoWidth,
+              videoEl.videoHeight,
+              next.resolution
+            );
+            targetSizeRef.current = nextSize;
+            canvas.width = nextSize.w;
+            canvas.height = nextSize.h;
+            if (ctx2d && videoEl.readyState >= 2) {
+              ctx2d.drawImage(videoEl, 0, 0, nextSize.w, nextSize.h);
+              const curCue = findActiveCueText(
+                activeSubCuesRef.current,
+                videoEl.currentTime
+              );
+              drawCanvasSubtitles(ctx2d, curCue, nextSize.w, nextSize.h);
+              (
+                canvasVideoTrackRef.current as
+                  | (MediaStreamTrack & { requestFrame?: () => void })
+                  | null
+              )?.requestFrame?.();
+            }
+          }
+
+          const sender = vTrack.sender;
+          if (sender && typeof sender.getParameters === "function") {
+            try {
+              const params = sender.getParameters();
+              const sourceH =
+                videoEl?.videoHeight || targetSizeRef.current.h || preset.height;
+              const scaleDown = Math.max(1, sourceH / preset.height);
+              if (params.encodings && params.encodings.length > 0) {
+                params.encodings[0].maxBitrate = encoding.maxBitrate;
+                params.encodings[0].maxFramerate = encoding.maxFramerate;
+                params.encodings[0].scaleResolutionDownBy = scaleDown;
+              }
+              params.degradationPreference = degradationPreference;
+              void sender.setParameters(params).catch(() => {
+                // Retry without scaleResolutionDownBy if browser rejects live changes
+                try {
+                  const retryParams = sender.getParameters();
+                  if (retryParams.encodings?.[0]) {
+                    retryParams.encodings[0].maxBitrate = encoding.maxBitrate;
+                    retryParams.encodings[0].maxFramerate =
+                      encoding.maxFramerate;
+                    delete retryParams.encodings[0].scaleResolutionDownBy;
+                  }
+                  retryParams.degradationPreference = degradationPreference;
+                  void sender.setParameters(retryParams).catch(() => {
+                    activeMetaRef.current.requiresRestart = true;
+                    onBroadcastStateChange?.({
+                      isBroadcasting: true,
+                      videoTrack: activeVideoPubTrackRef.current,
+                      audioTrack: activeAudioPubTrackRef.current,
+                      activeCodec: activeMetaRef.current.codec,
+                      activeAudioBitrate: activeMetaRef.current.audioBitrate,
+                      activeRed: activeMetaRef.current.red,
+                      requiresRestart: true,
+                    });
+                  });
+                } catch {
+                  activeMetaRef.current.requiresRestart = true;
+                }
+              });
+            } catch {
+              activeMetaRef.current.requiresRestart = true;
+            }
+          }
+        },
+        restartStream: () => {
+          void startBroadcast(streamSettingsRef.current);
+        },
       }),
-      []
+      [onBroadcastStateChange, startBroadcast]
     );
 
     // Revoke object URL on change or unmount
@@ -2070,113 +2216,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                       <button
                         type="button"
                         onClick={() => {
-                          const order: StreamQuality[] = [
-                            "540p",
-                            "720p",
-                            "1080p",
-                          ];
-                          const next =
-                            order[
-                              (order.indexOf(streamQuality) + 1) % order.length
-                            ];
-                          setStreamQuality(next);
-
-                          if (
-                            next === "1080p" &&
-                            typeof window !== "undefined" &&
-                            window.matchMedia("(pointer: coarse)").matches
-                          ) {
-                            setMobile1080pHint(
-                              "1080p uses heavy CPU & upload — 540p/720p is smoother on phones"
-                            );
-                          } else {
-                            setMobile1080pHint(null);
-                          }
-
-                          if (isBroadcasting) {
-                            const nextCfg = QUALITY_CONFIG[next];
-                            const videoEl = videoRef.current;
-                            const canvas = canvasRef.current;
-                            const ctx2d = canvasCtxRef.current;
-                            if (videoEl && canvas) {
-                              const nextSize = computeAspectFittedSize(
-                                videoEl.videoWidth,
-                                videoEl.videoHeight,
-                                next
-                              );
-                              targetSizeRef.current = nextSize;
-                              canvas.width = nextSize.w;
-                              canvas.height = nextSize.h;
-                              if (ctx2d && videoEl.readyState >= 2) {
-                                ctx2d.drawImage(
-                                  videoEl,
-                                  0,
-                                  0,
-                                  nextSize.w,
-                                  nextSize.h
-                                );
-                                const curCue = findActiveCueText(
-                                  activeSubCuesRef.current,
-                                  videoEl.currentTime
-                                );
-                                drawCanvasSubtitles(
-                                  ctx2d,
-                                  curCue,
-                                  nextSize.w,
-                                  nextSize.h
-                                );
-                                (
-                                  canvasVideoTrackRef.current as
-                                    | (MediaStreamTrack & {
-                                        requestFrame?: () => void;
-                                      })
-                                    | null
-                                )?.requestFrame?.();
-                              }
-                            }
-
-                            const videoPub = publishedPubsRef.current.find(
-                              (p) => p.trackName === LOCAL_FILE_VIDEO_NAME
-                            );
-                            const sender = (
-                              videoPub?.track as
-                                | { sender?: RTCRtpSender }
-                                | undefined
-                            )?.sender;
-                            if (
-                              sender &&
-                              typeof sender.getParameters === "function"
-                            ) {
-                              try {
-                                const params = sender.getParameters();
-                                if (
-                                  params.encodings &&
-                                  params.encodings.length > 0
-                                ) {
-                                  params.encodings[0].maxBitrate =
-                                    nextCfg.maxBitrate;
-                                  params.encodings[0].maxFramerate = 24;
-                                  void sender.setParameters(params).catch(() => {});
-                                }
-                              } catch {
-                                // Ignore sender parameter update errors
-                              }
-                            }
-                          }
-                        }}
-                        title={`Stream quality: ${streamQuality} (click to switch 540p / 720p / 1080p)`}
-                        className={`shrink-0 rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
-                          streamQuality === "1080p"
-                            ? "border-amber-500/40 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25"
-                            : "border-white/10 bg-[#1A1B21] text-zinc-300 hover:bg-zinc-800"
-                        }`}
-                      >
-                        {streamQuality}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
                           if (isBroadcasting) {
                             void stopBroadcast();
                           } else {
@@ -2353,20 +2392,6 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           </div>
         )}
 
-        {!isFullscreen && isHost && mobile1080pHint && (
-          <div className="flex items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-200">
-            <span>{mobile1080pHint}</span>
-            <button
-              type="button"
-              onClick={() => setMobile1080pHint(null)}
-              aria-label="Dismiss 1080p hint"
-              className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-
         {/* Compact Obsidian & Amber Dolby/DTS Prompt & Mobile >4GB Hint Bar */}
         {!isFullscreen &&
           fileName &&
@@ -2502,7 +2527,7 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
           onDrop={handleDrop}
           className={`relative flex w-full items-center justify-center overflow-hidden bg-black ${
             isFullscreen
-              ? "h-full flex-1"
+              ? "huss-fs-fill-wrap h-full flex-1"
               : "aspect-video lg:aspect-auto lg:flex-1"
           }`}
         >
@@ -2624,20 +2649,77 @@ const LocalFilePlayer = forwardRef<CinemaPlayerHandle, LocalFilePlayerProps>(
                   "This browser cannot natively decode this file's video/audio codec (common with some .mkv HEVC/AC3 files). Try Chrome/Edge, or play it in VLC/MPV and use Screen Share."
                 )
               }
-              className="h-full w-full cursor-pointer touch-manipulation bg-black object-contain"
+              style={
+                isFullscreen
+                  ? {
+                      objectFit: zoomMode === "fill" ? "cover" : "contain",
+                      transform:
+                        zoomMode === "cinema"
+                          ? `scale(${cinemaScale})`
+                          : undefined,
+                      transformOrigin: "center center",
+                    }
+                  : undefined
+              }
+              className={`h-full w-full cursor-pointer touch-manipulation bg-black ${
+                isFullscreen ? "huss-fs-video" : "object-contain"
+              }`}
             />
           ) : isReceivingStream ? (
             <div
               data-video-surface="true"
-              className="relative flex h-full w-full items-center justify-center bg-black"
+              onClick={() => {
+                if (!isFullscreen || !onCycleZoom) return;
+                const now = Date.now();
+                if (now - lastTapZoomRef.current < 320) {
+                  onCycleZoom();
+                  lastTapZoomRef.current = 0;
+                } else {
+                  lastTapZoomRef.current = now;
+                }
+              }}
+              className={`relative flex h-full w-full items-center justify-center overflow-hidden bg-black ${
+                isFullscreen ? "huss-fs-fill-wrap" : ""
+              }`}
             >
               <video
                 ref={guestVideoRef}
                 playsInline
                 autoPlay
                 muted
-                className="h-full w-full object-contain"
+                style={
+                  isFullscreen
+                    ? {
+                        objectFit: zoomMode === "fill" ? "cover" : "contain",
+                        transform:
+                          zoomMode === "cinema"
+                            ? `scale(${cinemaScale})`
+                            : undefined,
+                        transformOrigin: "center center",
+                      }
+                    : undefined
+                }
+                className={`h-full w-full ${
+                  isFullscreen ? "huss-fs-video" : "object-contain"
+                }`}
               />
+              {!isHost && qualityBadgeLabel && (
+                <div
+                  style={
+                    isFullscreen
+                      ? {
+                          top: "max(0.75rem, env(safe-area-inset-top))",
+                          right: "max(0.75rem, env(safe-area-inset-right))",
+                        }
+                      : undefined
+                  }
+                  className={`pointer-events-none absolute z-20 rounded-full border border-white/15 bg-black/60 px-2.5 py-1 font-mono text-[10px] font-medium text-zinc-200 backdrop-blur-md ${
+                    isFullscreen ? "" : "right-2.5 top-2.5"
+                  }`}
+                >
+                  {qualityBadgeLabel}
+                </div>
+              )}
               {autoplayBlocked && (
                 <button
                   type="button"

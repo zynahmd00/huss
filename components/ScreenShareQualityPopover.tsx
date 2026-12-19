@@ -31,6 +31,10 @@ export interface LiveStreamStats {
 }
 
 interface ScreenShareQualityPopoverProps {
+  popoverTitle?: string;
+  warningText?: string;
+  showSuppressLocalAudio?: boolean;
+  restartButtonLabel?: string;
   settings: ScreenShareSettings;
   activeCodecWhileSharing: ScreenCodec | null;
   activeAudioBitrateWhileSharing: ScreenAudioBitrate | null;
@@ -45,6 +49,10 @@ interface ScreenShareQualityPopoverProps {
 }
 
 export default function ScreenShareQualityPopover({
+  popoverTitle = "Screen Share Quality",
+  warningText = "Needs strong upload speed & PC encoder",
+  showSuppressLocalAudio = true,
+  restartButtonLabel = "Apply (may re-prompt)",
   settings,
   activeCodecWhileSharing,
   activeAudioBitrateWhileSharing,
@@ -82,7 +90,8 @@ export default function ScreenShareQualityPopover({
         activeAudioBitrateWhileSharing !== settings.audioBitrate) ||
       (activeRedWhileSharing !== null &&
         activeRedWhileSharing !== settings.red) ||
-      (activeSuppressLocalWhileSharing !== null &&
+      (showSuppressLocalAudio &&
+        activeSuppressLocalWhileSharing !== null &&
         activeSuppressLocalWhileSharing !==
           settings.suppressLocalAudioPlayback));
 
@@ -267,7 +276,7 @@ export default function ScreenShareQualityPopover({
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="h-4 w-4 text-[var(--huss-accent-light)]" />
                 <span className="font-heading text-sm font-semibold text-white">
-                  Stream Quality
+                  {popoverTitle}
                 </span>
               </div>
               <button
@@ -307,7 +316,7 @@ export default function ScreenShareQualityPopover({
               {preset.highBandwidthWarning && (
                 <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1 text-[10px] text-amber-200">
                   <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
-                  <span>Needs strong upload speed &amp; PC encoder</span>
+                  <span>{warningText}</span>
                 </div>
               )}
             </div>
@@ -441,17 +450,19 @@ export default function ScreenShareQualityPopover({
                 />
               </label>
 
-              <label className="flex cursor-pointer items-center justify-between text-[11px] text-zinc-300">
-                <span>Mute local tab audio</span>
-                <input
-                  type="checkbox"
-                  checked={settings.suppressLocalAudioPlayback}
-                  onChange={(e) =>
-                    update("suppressLocalAudioPlayback", e.target.checked)
-                  }
-                  className="h-3.5 w-3.5 accent-amber-500"
-                />
-              </label>
+              {showSuppressLocalAudio && (
+                <label className="flex cursor-pointer items-center justify-between text-[11px] text-zinc-300">
+                  <span>Mute local tab audio</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.suppressLocalAudioPlayback}
+                    onChange={(e) =>
+                      update("suppressLocalAudioPlayback", e.target.checked)
+                    }
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                </label>
+              )}
             </div>
 
             {/* Live Stats */}
@@ -492,7 +503,7 @@ export default function ScreenShareQualityPopover({
                 }}
                 className="w-full rounded-xl bg-[var(--huss-accent)] px-3 py-2 text-xs font-semibold text-[var(--huss-accent-fg)] transition hover:opacity-90"
               >
-                Apply (may re-prompt)
+                {restartButtonLabel}
               </button>
             )}
           </div>,
