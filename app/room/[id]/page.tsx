@@ -28,6 +28,8 @@ import {
 import {
   AudioPresets,
   ConnectionState,
+  LocalAudioTrack,
+  LocalVideoTrack,
   MediaDeviceFailure,
   Participant,
   RemoteAudioTrack,
@@ -80,6 +82,7 @@ import RoomChat from "@/components/RoomChat";
 import FullscreenChatOverlay from "@/components/FullscreenChatOverlay";
 import LocalFilePlayer from "@/components/LocalFilePlayer";
 import ProfileModal from "@/components/ProfileModal";
+import ScreenShareQualityPopover from "@/components/ScreenShareQualityPopover";
 import { useRoomChat, type IncomingChatToast } from "@/hooks/useRoomChat";
 import {
   UserAvatar,
@@ -91,6 +94,23 @@ import {
   PREFERENCES_UPDATED_EVENT,
   isRoomPinned,
 } from "@/lib/preferences";
+import {
+  DEFAULT_SCREEN_SHARE_SETTINGS,
+  buildScreenShareAudioPublishOptions,
+  buildScreenShareCaptureOptions,
+  buildScreenShareVideoPublishOptions,
+  formatQualityBadgeLabel,
+  getContentHint,
+  getDegradationPreference,
+  getPresetEncoding,
+  getResolutionPreset,
+  loadScreenShareSettings,
+  saveScreenShareSettings,
+  type ScreenAudioBitrate,
+  type ScreenCodec,
+  type ScreenShareSettings,
+  type ScreenZoomMode,
+} from "@/lib/screenShareConfig";
 
 type StageMode = "link" | "screen" | "file";
 type MobileTab = "chat" | "participants";
@@ -142,31 +162,98 @@ function ScreenShareStage({
   isFullscreen = false,
   supportsScreenShare = true,
   onSwitchMode,
+  isHost = false,
+  zoomMode = "fit",
+  cinemaScale = 1.33,
+  onCycleZoom,
+  fallbackBadgeLabel,
 }: {
   onStartHint?: boolean;
   isFullscreen?: boolean;
   supportsScreenShare?: boolean;
   onSwitchMode?: (mode: StageMode) => void;
+  isHost?: boolean;
+  zoomMode?: ScreenZoomMode;
+  cinemaScale?: number;
+  onCycleZoom?: () => void;
+  fallbackBadgeLabel?: string;
 }) {
   const screenTracks = useTracks(
     [{ source: Track.Source.ScreenShare, withPlaceholder: false }],
     { onlySubscribed: false }
   );
+  const lastTapRef = useRef(0);
+  const [viewerResLabel, setViewerResLabel] = useState<string | null>(null);
 
   const activeTrack = screenTracks[0];
 
+  useEffect(() => {
+    if (!activeTrack || !isTrackReference(activeTrack)) {
+      return;
+    }
+    const readDim = () => {
+      const dims = activeTrack.publication.dimensions;
+      if (dims && dims.width > 0 && dims.height > 0) {
+        setViewerResLabel(`${dims.height}p`);
+      } else {
+        setViewerResLabel(null);
+      }
+    };
+    readDim();
+    const id = window.setInterval(readDim, 2000);
+    return () => window.clearInterval(id);
+  }, [activeTrack]);
+
   if (activeTrack && isTrackReference(activeTrack)) {
+    const objectFitClass =
+      zoomMode === "fill" ? "object-cover" : "object-contain";
+    const videoStyle =
+      zoomMode === "cinema"
+        ? {
+            transform: `scale(${cinemaScale})`,
+            transformOrigin: "center center",
+          }
+        : undefined;
+
     return (
       <div
         data-video-surface="true"
-        className={`relative flex w-full items-center justify-center bg-black ${
+        onClick={() => {
+          if (!isFullscreen || !onCycleZoom) return;
+          const now = Date.now();
+          if (now - lastTapRef.current < 320) {
+            onCycleZoom();
+            lastTapRef.current = 0;
+          } else {
+            lastTapRef.current = now;
+          }
+        }}
+        className={`huss-screen-surface relative flex w-full items-center justify-center overflow-hidden bg-black p-0 ${
           isFullscreen ? "h-full" : "aspect-video lg:aspect-auto lg:h-full"
         }`}
       >
         <VideoTrack
           trackRef={activeTrack}
-          className="h-full w-full object-contain"
+          style={videoStyle}
+          className={`h-full w-full transition-transform duration-150 ${objectFitClass}`}
         />
+        {!isHost && (viewerResLabel || fallbackBadgeLabel) && (
+          <div
+            style={
+              isFullscreen
+                ? {
+                    top: "max(0.75rem, env(safe-area-inset-top))",
+                    right: "max(0.75rem, env(safe-area-inset-right))",
+                  }
+                : undefined
+            }
+            className={`pointer-events-none absolute z-20 rounded-full border border-white/15 bg-black/60 px-2.5 py-1 font-mono text-[10px] font-medium text-zinc-200 backdrop-blur-md ${
+              isFullscreen ? "" : "right-2.5 top-2.5"
+            }`}
+          >
+            {viewerResLabel || fallbackBadgeLabel}
+          </div>
+        )}
       </div>
     );
   }
@@ -793,6 +880,7 @@ function MediaControlBar({
   onToggleTheaterMode,
   supportsScreenShare = true,
   onReportError,
+  onScreenQualityLabelChange,
 }: {
   isHost: boolean;
   onLeave: () => void;
@@ -800,6 +888,7 @@ function MediaControlBar({
   onToggleTheaterMode: () => void;
   supportsScreenShare?: boolean;
   onReportError?: (msg: string | null) => void;
+  onScreenQualityLabelChange?: (label: string) => void;
 }) {
   const room = useRoomContext();
   const {
@@ -814,6 +903,38 @@ function MediaControlBar({
 
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [screenSettings, setScreenSettings] = useState<ScreenShareSettings>(
+    DEFAULT_SCREEN_SHARE_SETTINGS
+  );
+  const [activeScreenVideoTrack, setActiveScreenVideoTrack] =
+    useState<LocalVideoTrack | null>(null);
+  const [activeScreenAudioTrack, setActiveScreenAudioTrack] =
+    useState<LocalAudioTrack | null>(null);
+  const [activeCodecWhileSharing, setActiveCodecWhileSharing] =
+    useState<ScreenCodec | null>(null);
+  const [activeAudioBitrateWhileSharing, setActiveAudioBitrateWhileSharing] =
+    useState<ScreenAudioBitrate | null>(null);
+  const [activeRedWhileSharing, setActiveRedWhileSharing] = useState<
+    boolean | null
+  >(null);
+  const [activeSuppressLocalWhileSharing, setActiveSuppressLocalWhileSharing] =
+    useState<boolean | null>(null);
+  const [requiresRestartNotice, setRequiresRestartNotice] = useState(false);
+
+  const screenVideoTrackRef = useRef<LocalVideoTrack | null>(null);
+  const screenAudioTrackRef = useRef<LocalAudioTrack | null>(null);
+  const endedListenerRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const loaded = loadScreenShareSettings();
+    const id = window.setTimeout(() => {
+      setScreenSettings(loaded);
+      onScreenQualityLabelChange?.(
+        formatQualityBadgeLabel(loaded.resolution, loaded.fps)
+      );
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [onScreenQualityLabelChange]);
 
   const reportError = useCallback(
     (msg: string | null) => {
@@ -835,6 +956,260 @@ function MediaControlBar({
   }, [mediaError]);
 
   const isConnected = room.state === ConnectionState.Connected;
+
+  const stopScreenShareTracks = useCallback(async () => {
+    const vTrack = screenVideoTrackRef.current;
+    const aTrack = screenAudioTrackRef.current;
+    if (vTrack && endedListenerRef.current) {
+      vTrack.mediaStreamTrack.removeEventListener(
+        "ended",
+        endedListenerRef.current
+      );
+      endedListenerRef.current = null;
+    }
+
+    const unpublishTasks: Promise<unknown>[] = [];
+    const seen = new Set<MediaStreamTrack>();
+
+    if (vTrack) {
+      seen.add(vTrack.mediaStreamTrack);
+      unpublishTasks.push(
+        localParticipant.unpublishTrack(vTrack, true).catch(() => {})
+      );
+      try {
+        vTrack.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    if (aTrack) {
+      seen.add(aTrack.mediaStreamTrack);
+      unpublishTasks.push(
+        localParticipant.unpublishTrack(aTrack, true).catch(() => {})
+      );
+      try {
+        aTrack.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+
+    for (const source of [
+      Track.Source.ScreenShare,
+      Track.Source.ScreenShareAudio,
+    ]) {
+      const pub = localParticipant.getTrackPublication(source);
+      const track = pub?.track;
+      if (track && !seen.has(track.mediaStreamTrack)) {
+        unpublishTasks.push(
+          localParticipant.unpublishTrack(track, true).catch(() => {})
+        );
+        try {
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      }
+    }
+
+    await Promise.all(unpublishTasks);
+
+    screenVideoTrackRef.current = null;
+    screenAudioTrackRef.current = null;
+    setActiveScreenVideoTrack(null);
+    setActiveScreenAudioTrack(null);
+    setActiveCodecWhileSharing(null);
+    setActiveAudioBitrateWhileSharing(null);
+    setActiveRedWhileSharing(null);
+    setActiveSuppressLocalWhileSharing(null);
+    setRequiresRestartNotice(false);
+  }, [localParticipant]);
+
+  const startScreenShare = useCallback(
+    async (settings: ScreenShareSettings) => {
+      let tracks;
+      try {
+        tracks = await localParticipant.createScreenTracks(
+          buildScreenShareCaptureOptions(settings, false)
+        );
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (err.name === "OverconstrainedError" || err.name === "TypeError")
+        ) {
+          tracks = await localParticipant.createScreenTracks(
+            buildScreenShareCaptureOptions(settings, true)
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      const vTrack = tracks.find(
+        (t): t is LocalVideoTrack => t.kind === Track.Kind.Video
+      );
+      const aTrack = tracks.find(
+        (t): t is LocalAudioTrack => t.kind === Track.Kind.Audio
+      );
+
+      if (!vTrack) {
+        for (const t of tracks) {
+          try {
+            t.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        throw new Error("No screen video track was returned by the browser.");
+      }
+
+      try {
+        vTrack.mediaStreamTrack.contentHint = getContentHint(settings);
+      } catch {
+        // Ignore unsupported contentHint assignment
+      }
+
+      const publishTasks: Promise<unknown>[] = [
+        localParticipant.publishTrack(
+          vTrack,
+          buildScreenShareVideoPublishOptions(settings)
+        ),
+      ];
+      if (aTrack) {
+        publishTasks.push(
+          localParticipant.publishTrack(
+            aTrack,
+            buildScreenShareAudioPublishOptions(settings)
+          )
+        );
+      }
+
+      try {
+        await Promise.all(publishTasks);
+      } catch (err) {
+        for (const t of tracks) {
+          try {
+            t.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        throw err;
+      }
+
+      const handleEnded = () => {
+        void stopScreenShareTracks();
+      };
+      endedListenerRef.current = handleEnded;
+      vTrack.mediaStreamTrack.addEventListener("ended", handleEnded, {
+        once: true,
+      });
+
+      screenVideoTrackRef.current = vTrack;
+      screenAudioTrackRef.current = aTrack ?? null;
+      setActiveScreenVideoTrack(vTrack);
+      setActiveScreenAudioTrack(aTrack ?? null);
+      setActiveCodecWhileSharing(settings.codec);
+      setActiveAudioBitrateWhileSharing(settings.audioBitrate);
+      setActiveRedWhileSharing(settings.red);
+      setActiveSuppressLocalWhileSharing(settings.suppressLocalAudioPlayback);
+      setRequiresRestartNotice(false);
+    },
+    [localParticipant, stopScreenShareTracks]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (screenVideoTrackRef.current && endedListenerRef.current) {
+        screenVideoTrackRef.current.mediaStreamTrack.removeEventListener(
+          "ended",
+          endedListenerRef.current
+        );
+      }
+    };
+  }, []);
+
+  const handleChangeScreenSettings = useCallback(
+    async (next: ScreenShareSettings) => {
+      setScreenSettings(next);
+      saveScreenShareSettings(next);
+      onScreenQualityLabelChange?.(
+        formatQualityBadgeLabel(next.resolution, next.fps)
+      );
+
+      const vTrack = screenVideoTrackRef.current;
+      if (!vTrack) return;
+
+      const preset = getResolutionPreset(next.resolution);
+      const encoding = getPresetEncoding(next);
+      const degradationPreference = getDegradationPreference(next);
+
+      try {
+        vTrack.mediaStreamTrack.contentHint = getContentHint(next);
+      } catch {
+        // Ignore
+      }
+
+      try {
+        await vTrack.mediaStreamTrack.applyConstraints({
+          width: { ideal: preset.width },
+          height: { ideal: preset.height },
+          frameRate: { ideal: next.fps },
+        });
+      } catch {
+        setRequiresRestartNotice(true);
+      }
+
+      const sender = vTrack.sender;
+      if (sender && typeof sender.getParameters === "function") {
+        try {
+          const params = sender.getParameters();
+          if (params.encodings && params.encodings.length > 0) {
+            params.encodings[0].maxBitrate = encoding.maxBitrate;
+            params.encodings[0].maxFramerate = encoding.maxFramerate;
+          } else {
+            params.encodings = [
+              {
+                maxBitrate: encoding.maxBitrate,
+                maxFramerate: encoding.maxFramerate,
+              },
+            ];
+          }
+          params.degradationPreference = degradationPreference;
+          await sender.setParameters(params);
+        } catch {
+          setRequiresRestartNotice(true);
+        }
+      }
+    },
+    [onScreenQualityLabelChange]
+  );
+
+  const handleRestartScreenShare = useCallback(async () => {
+    if (!isConnected) return;
+    reportError(null);
+    setPendingAction("screen");
+    try {
+      await stopScreenShareTracks();
+      await startScreenShare(screenSettings);
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.name === "AbortError" || err.name === "NotAllowedError")
+      ) {
+        return;
+      }
+      reportError(formatMediaError(err, "Screen Share"));
+    } finally {
+      setPendingAction(null);
+    }
+  }, [
+    isConnected,
+    reportError,
+    screenSettings,
+    startScreenShare,
+    stopScreenShareTracks,
+  ]);
 
   const toggleMic = async () => {
     if (!isConnected) {
@@ -893,10 +1268,11 @@ function MediaControlBar({
     reportError(null);
     setPendingAction("screen");
     try {
-      await localParticipant.setScreenShareEnabled(!isScreenShareEnabled, {
-        audio: true,
-        resolution: VideoPresets.h1080.resolution,
-      });
+      if (isScreenShareEnabled || screenVideoTrackRef.current) {
+        await stopScreenShareTracks();
+      } else {
+        await startScreenShare(screenSettings);
+      }
     } catch (err) {
       if (
         err instanceof Error &&
@@ -1002,28 +1378,43 @@ function MediaControlBar({
         </button>
 
         {isHost && (
-          <button
-            type="button"
-            onClick={() => void toggleScreenShare()}
-            disabled={pendingAction === "screen"}
-            aria-label={
-              isScreenShareEnabled ? "Stop screen share" : "Share screen"
-            }
-            className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
-              isScreenShareEnabled
-                ? "border-amber-500/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-                : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
-            }`}
-          >
-            {isScreenShareEnabled ? (
-              <MonitorOff className="h-4 w-4 text-amber-400" />
-            ) : (
-              <MonitorUp className="h-4 w-4 text-zinc-400" />
-            )}
-            <span className="hidden lg:inline">
-              {isScreenShareEnabled ? "Stop Share" : "Share Screen"}
-            </span>
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => void toggleScreenShare()}
+              disabled={pendingAction === "screen"}
+              aria-label={
+                isScreenShareEnabled ? "Stop screen share" : "Share screen"
+              }
+              className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 lg:h-auto lg:px-3.5 lg:py-2 ${
+                isScreenShareEnabled
+                  ? "border-amber-500/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                  : "border-white/[0.08] bg-[#18191F] text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              {isScreenShareEnabled ? (
+                <MonitorOff className="h-4 w-4 text-amber-400" />
+              ) : (
+                <MonitorUp className="h-4 w-4 text-zinc-400" />
+              )}
+              <span className="hidden lg:inline">
+                {isScreenShareEnabled ? "Stop Share" : "Share Screen"}
+              </span>
+            </button>
+            <ScreenShareQualityPopover
+              settings={screenSettings}
+              activeCodecWhileSharing={activeCodecWhileSharing}
+              activeAudioBitrateWhileSharing={activeAudioBitrateWhileSharing}
+              activeRedWhileSharing={activeRedWhileSharing}
+              activeSuppressLocalWhileSharing={activeSuppressLocalWhileSharing}
+              isSharing={Boolean(isScreenShareEnabled || activeScreenVideoTrack)}
+              requiresRestartNotice={requiresRestartNotice}
+              videoTrack={activeScreenVideoTrack}
+              audioTrack={activeScreenAudioTrack}
+              onChangeSettings={(next) => void handleChangeScreenSettings(next)}
+              onRestartShare={() => void handleRestartScreenShare()}
+            />
+          </>
         )}
 
         {isTheaterMode && (
@@ -1141,6 +1532,15 @@ function TheaterContent({
 
   const [stageMode, setStageMode] = useState<StageMode>("link");
   const [hasActiveScreenShare, setHasActiveScreenShare] = useState(false);
+  const [screenZoomMode, setScreenZoomMode] = useState<ScreenZoomMode>("fit");
+  const [cinemaScale, setCinemaScale] = useState(1.33);
+  const [screenQualityBadge, setScreenQualityBadge] = useState("1080p • 30fps");
+
+  const handleCycleScreenZoom = useCallback(() => {
+    setScreenZoomMode((prev) =>
+      prev === "fit" ? "fill" : prev === "fill" ? "cinema" : "fit"
+    );
+  }, []);
   const [isTheaterMode, setIsTheaterMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
@@ -1626,7 +2026,11 @@ function TheaterContent({
 
       if (!document.fullscreenElement && !doc.webkitFullscreenElement) {
         if (el?.requestFullscreen) {
-          await el.requestFullscreen();
+          try {
+            await el.requestFullscreen({ navigationUI: "hide" });
+          } catch {
+            await el.requestFullscreen();
+          }
         } else if (el?.webkitRequestFullscreen) {
           await el.webkitRequestFullscreen();
         }
@@ -2467,6 +2871,7 @@ function TheaterContent({
             {/* Cinema Stage Container */}
             <div
               ref={stageContainerRef}
+              data-fullscreen={isFullscreen ? "true" : "false"}
               onTouchStartCapture={() => {
                 lastTouchTimeRef.current = Date.now();
               }}
@@ -2481,9 +2886,9 @@ function TheaterContent({
               onMouseMove={handleStageActivity}
               onMouseEnter={() => handleStageActivity()}
               onClick={handleStageClick}
-              className={`relative touch-manipulation overflow-hidden bg-[#050507] transition-all duration-200 ${
+              className={`huss-stage-fullscreen relative touch-manipulation overflow-hidden transition-all duration-200 ${
                 isFullscreen
-                  ? `h-full w-full ${
+                  ? `h-full w-full bg-black ${
                       isActivePlaying &&
                       !controlsVisible &&
                       !isFullscreenChatOpen &&
@@ -2492,8 +2897,8 @@ function TheaterContent({
                         : "cursor-auto"
                     }`
                   : effectiveChatExpanded
-                  ? "max-h-[128px] w-full lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
-                  : "h-auto w-full lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
+                  ? "max-h-[128px] w-full bg-[#050507] lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
+                  : "h-auto w-full bg-[#050507] lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
               }`}
             >
 
@@ -2535,6 +2940,11 @@ function TheaterContent({
                     isFullscreen={isFullscreen}
                     supportsScreenShare={supportsScreenShare}
                     onSwitchMode={isHost ? handleSelectStageMode : undefined}
+                    isHost={isHost}
+                    zoomMode={isFullscreen ? screenZoomMode : "fit"}
+                    cinemaScale={cinemaScale}
+                    onCycleZoom={handleCycleScreenZoom}
+                    fallbackBadgeLabel={screenQualityBadge}
                   />
                 ) : (
                   <ScreenShareStage
@@ -2542,6 +2952,11 @@ function TheaterContent({
                     isFullscreen={isFullscreen}
                     supportsScreenShare={supportsScreenShare}
                     onSwitchMode={isHost ? handleSelectStageMode : undefined}
+                    isHost={isHost}
+                    zoomMode={isFullscreen ? screenZoomMode : "fit"}
+                    cinemaScale={cinemaScale}
+                    onCycleZoom={handleCycleScreenZoom}
+                    fallbackBadgeLabel={screenQualityBadge}
                   />
                 )}
               </div>
@@ -2689,6 +3104,15 @@ function TheaterContent({
                     scheduleHideControls(isActivePlaying, 2500);
                   }
                 }}
+                style={
+                  isFullscreen
+                    ? {
+                        bottom: "max(0.75rem, env(safe-area-inset-bottom))",
+                        maxWidth:
+                          "calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 1.5rem)",
+                      }
+                    : undefined
+                }
                 className={`absolute bottom-3 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 cursor-auto touch-manipulation items-center gap-3 rounded-2xl border border-white/15 bg-[#1A1815]/80 px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-opacity duration-150 ${
                   isFullscreen ? "flex" : "hidden lg:flex"
                 } ${
@@ -2697,6 +3121,56 @@ function TheaterContent({
                     : "pointer-events-none opacity-0"
                 } ${stageMode === "screen" ? "!w-auto" : ""}`}
               >
+                {stageMode === "screen" && isFullscreen && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex items-center rounded-lg border border-white/10 bg-black/40 p-0.5">
+                      {(
+                        [
+                          { id: "fit", label: "Fit" },
+                          { id: "fill", label: "Fill" },
+                          { id: "cinema", label: "Cinema" },
+                        ] as { id: ScreenZoomMode; label: string }[]
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() => {
+                            setScreenZoomMode(mode.id);
+                            resetControlsTimer();
+                          }}
+                          className={`rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+                            screenZoomMode === mode.id
+                              ? "bg-[var(--huss-accent)] text-[var(--huss-accent-fg)]"
+                              : "text-zinc-300 hover:text-white"
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
+                    {screenZoomMode === "cinema" && (
+                      <div className="flex items-center gap-1.5 pl-1">
+                        <input
+                          type="range"
+                          min={1}
+                          max={1.5}
+                          step={0.01}
+                          value={cinemaScale}
+                          onChange={(e) => {
+                            setCinemaScale(Number(e.target.value));
+                            resetControlsTimer();
+                          }}
+                          aria-label="Cinema zoom level"
+                          className="h-1 w-16 cursor-pointer accent-amber-400"
+                        />
+                        <span className="font-mono text-[10px] tabular-nums text-zinc-300">
+                          {cinemaScale.toFixed(2)}x
+                        </span>
+                      </div>
+                    )}
+                    <div className="h-4 w-px shrink-0 bg-white/15" />
+                  </div>
+                )}
                 {stageMode !== "screen" && (
                   <>
                     {isHost && (
@@ -2974,6 +3448,7 @@ function TheaterContent({
                 onToggleTheaterMode={() => setIsTheaterMode((prev) => !prev)}
                 supportsScreenShare={supportsScreenShare}
                 onReportError={onReportMediaError}
+                onScreenQualityLabelChange={setScreenQualityBadge}
               />
             ) : (
               <div className="flex items-center justify-between px-3 py-2 text-xs text-zinc-500 lg:px-0 lg:py-0.5">
@@ -3767,8 +4242,8 @@ function RoomPageInner() {
             dtx: true,
             red: true,
             screenShareEncoding: {
-              maxBitrate: 3_500_000,
-              maxFramerate: 60,
+              maxBitrate: 5_000_000,
+              maxFramerate: 30,
             },
             videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
           },

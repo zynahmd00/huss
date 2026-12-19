@@ -206,6 +206,31 @@ h3,
   transform-origin: center 48% !important;
 }
 
+/* True edge-to-edge pure-black fullscreen stage */
+.huss-stage-fullscreen:fullscreen,
+.huss-stage-fullscreen:-webkit-full-screen,
+.huss-stage-fullscreen[data-fullscreen="true"] {
+  background: #000000 !important;
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  aspect-ratio: auto !important;
+}
+
+.huss-screen-surface video {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+}
+
 /* Opening Splash Screen */
 html[data-skip-splash="1"] #huss-splash {
   display: none !important;
