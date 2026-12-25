@@ -63,6 +63,64 @@ function useSafeClipId(prefix: string): string {
 const ART_PATH = buildScallopedPath(124, 6.5);
 const ART_PATH_NORM = buildScallopedPath(124, 6.5, LOBES, 64, true);
 const TRACK_PATH = buildScallopedPath(138, 7);
+const PLAY_BADGE_PATH = buildScallopedPath(136, 12);
+
+/** Chunky 8-lobe scalloped white Play/Pause badge matching the Huss music identity. */
+export function ScallopedPlayButton({
+  playing,
+  disabled,
+  onClick,
+  ariaLabel,
+  className = "h-16 w-16",
+}: {
+  playing: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      aria-label={ariaLabel ?? (playing ? "Pause" : "Play")}
+      className={`group relative flex shrink-0 items-center justify-center transition-transform duration-150 hover:scale-[1.04] active:scale-95 disabled:opacity-40 ${className}`}
+    >
+      <svg
+        viewBox={`0 0 ${VIEWBOX_SIZE} ${VIEWBOX_SIZE}`}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 h-full w-full drop-shadow-[0_10px_24px_rgba(255,255,255,0.14)]"
+      >
+        <path
+          d={PLAY_BADGE_PATH}
+          fill="#f4f4f5"
+          className="transition-colors duration-150 group-hover:fill-white"
+        />
+      </svg>
+      <span className="relative z-10 flex items-center justify-center text-[#0b0b10]">
+        {playing ? (
+          <svg
+            viewBox="0 0 24 24"
+            className="h-6 w-6 fill-current"
+            aria-hidden="true"
+          >
+            <rect x="6" y="4.5" width="4.5" height="15" rx="1.4" />
+            <rect x="13.5" y="4.5" width="4.5" height="15" rx="1.4" />
+          </svg>
+        ) : (
+          <svg
+            viewBox="0 0 24 24"
+            className="h-6 w-6 translate-x-[1.5px] fill-current"
+            aria-hidden="true"
+          >
+            <path d="M7.5 4.8c0-.9 1-1.45 1.78-1l11.2 7.2c.7.45.7 1.55 0 2l-11.2 7.2c-.78.5-1.78-.05-1.78-1V4.8z" />
+          </svg>
+        )}
+      </span>
+    </button>
+  );
+}
 
 export function ScallopedThumb({
   src,

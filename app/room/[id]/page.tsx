@@ -3255,29 +3255,14 @@ function TheaterContent({
                   onCopyLink={() => void handleCopyInvite()}
                   copiedCode={copiedCode}
                   copiedLink={copied}
+                  onOpenMobileChat={() => {
+                    setMobileTab("chat");
+                    setListenUnreadCount(0);
+                    setIsListenMobileSheetOpen(true);
+                  }}
+                  mobileChatUnreadCount={listenUnreadCount}
+                  participantCount={onlineCount}
                 />
-
-                {/* Mobile Floating Dark-Glass Chat Button (opens the existing RoomChat sheet) */}
-                {!isFullscreen && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileTab("chat");
-                      setListenUnreadCount(0);
-                      setIsListenMobileSheetOpen(true);
-                    }}
-                    aria-label="Open room chat"
-                    className="absolute bottom-3 right-3 z-40 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-zinc-950/75 px-3.5 py-2 text-xs font-medium text-white shadow-[0_10px_30px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-xl transition hover:bg-zinc-900/90 active:scale-95 lg:hidden"
-                  >
-                    <MessageSquare className="h-3.5 w-3.5 text-rose-400" />
-                    <span>Chat</span>
-                    {listenUnreadCount > 0 && (
-                      <span className="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">
-                        {listenUnreadCount > 99 ? "99+" : listenUnreadCount}
-                      </span>
-                    )}
-                  </button>
-                )}
               </div>
             )}
 
