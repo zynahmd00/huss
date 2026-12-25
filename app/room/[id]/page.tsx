@@ -1731,6 +1731,21 @@ function TheaterContent({
     useState<IncomingChatToast | null>(null);
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
   const [fullscreenUnreadCount, setFullscreenUnreadCount] = useState(0);
+  const [isListenMobileSheetOpen, setIsListenMobileSheetOpen] = useState(false);
+  const [listenUnreadCount, setListenUnreadCount] = useState(0);
+  const isListenMobileSheetOpenRef = useRef(false);
+  const isDesktopRef = useRef(isDesktop);
+  const mobileTabRef = useRef<MobileTab>(mobileTab);
+
+  useEffect(() => {
+    isListenMobileSheetOpenRef.current = isListenMobileSheetOpen;
+  }, [isListenMobileSheetOpen]);
+  useEffect(() => {
+    isDesktopRef.current = isDesktop;
+  }, [isDesktop]);
+  useEffect(() => {
+    mobileTabRef.current = mobileTab;
+  }, [mobileTab]);
 
   // Cinema control bar state
   const [linkPlaying, setLinkPlaying] = useState(false);
@@ -1785,6 +1800,9 @@ function TheaterContent({
   useEffect(() => {
     isHostRef.current = isHost;
   }, [isHost]);
+  useEffect(() => {
+    stageModeRef.current = stageMode;
+  }, [stageMode]);
 
   useEffect(() => {
     const supabase = getSupabaseClient();
@@ -2005,7 +2023,16 @@ function TheaterContent({
     const inFullscreen = Boolean(
       document.fullscreenElement || doc.webkitFullscreenElement
     );
-    if (!inFullscreen) return;
+    if (!inFullscreen) {
+      if (
+        stageModeRef.current === "listen" &&
+        !isDesktopRef.current &&
+        !(isListenMobileSheetOpenRef.current && mobileTabRef.current === "chat")
+      ) {
+        setListenUnreadCount((c) => c + 1);
+      }
+      return;
+    }
 
     if (isFullscreenChatOpenRef.current) return;
 
@@ -2026,6 +2053,8 @@ function TheaterContent({
     avatar: profile.avatar,
     isChatVisible: isFullscreen
       ? isFullscreenChatOpen
+      : stageMode === "listen" && !isDesktop
+      ? isListenMobileSheetOpen && mobileTab === "chat"
       : isDesktop || mobileTab === "chat",
     onOnlineCountChange,
     onIncomingMessage: handleIncomingMessage,
@@ -3010,9 +3039,9 @@ function TheaterContent({
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:gap-4 lg:p-4">
         {/* Stage Column */}
         <div
-          className={`flex shrink-0 flex-col bg-[#0B0A09] lg:min-h-0 lg:flex-1 ${
-            isTheaterMode ? "lg:w-full" : "lg:w-3/4"
-          }`}
+          className={`flex flex-col bg-[#0B0A09] lg:min-h-0 lg:flex-1 ${
+            stageMode === "listen" ? "min-h-0 flex-1" : "shrink-0"
+          } ${isTheaterMode ? "lg:w-full" : "lg:w-3/4"}`}
         >
           {liveKitError && (
             <div className="mb-0 flex items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200 lg:mb-2 lg:rounded-xl lg:border">
@@ -3067,6 +3096,8 @@ function TheaterContent({
             className={`relative ${
               isFullscreen
                 ? "h-full w-full"
+                : stageMode === "listen"
+                ? "min-h-0 w-full flex-1 lg:h-full"
                 : "h-auto w-full lg:h-full lg:min-h-0 lg:flex-1"
             }`}
           >
@@ -3106,6 +3137,8 @@ function TheaterContent({
                         ? "cursor-none"
                         : "cursor-auto"
                     }`
+                  : stageMode === "listen"
+                  ? "h-full w-full bg-[#0d0d11] lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
                   : effectiveChatExpanded
                   ? "max-h-[128px] w-full bg-[#050507] lg:h-full lg:max-h-none lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
                   : "h-auto w-full bg-[#050507] lg:h-full lg:rounded-2xl lg:border lg:border-white/[0.08] lg:shadow-[0_0_80px_-15px_rgba(245,158,11,0.25)]"
@@ -3210,7 +3243,7 @@ function TheaterContent({
             </div>
 
             {stageMode === "listen" && (
-              <div className="relative z-10 h-[min(calc(100dvh-168px),640px)] min-h-[380px] w-full lg:h-full lg:max-h-none lg:min-h-0">
+              <div className="relative z-10 h-full min-h-0 w-full">
                 <ListenTogetherPlayer
                   roomId={roomId}
                   username={username}
@@ -3223,6 +3256,28 @@ function TheaterContent({
                   copiedCode={copiedCode}
                   copiedLink={copied}
                 />
+
+                {/* Mobile Floating Dark-Glass Chat Button (opens the existing RoomChat sheet) */}
+                {!isFullscreen && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileTab("chat");
+                      setListenUnreadCount(0);
+                      setIsListenMobileSheetOpen(true);
+                    }}
+                    aria-label="Open room chat"
+                    className="absolute bottom-3 right-3 z-40 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-zinc-950/75 px-3.5 py-2 text-xs font-medium text-white shadow-[0_10px_30px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-xl transition hover:bg-zinc-900/90 active:scale-95 lg:hidden"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 text-rose-400" />
+                    <span>Chat</span>
+                    {listenUnreadCount > 0 && (
+                      <span className="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">
+                        {listenUnreadCount > 99 ? "99+" : listenUnreadCount}
+                      </span>
+                    )}
+                  </button>
+                )}
               </div>
             )}
 
@@ -3713,36 +3768,54 @@ function TheaterContent({
           </div>
         </div>
 
-        {/* Right Sidebar (Modular Obsidian Cards on Desktop + Docked Sheet on Mobile) */}
+        {/* Backdrop when mobile Listen Together Chat/Participants sheet is open */}
+        {stageMode === "listen" && isListenMobileSheetOpen && (
+          <div
+            onClick={() => setIsListenMobileSheetOpen(false)}
+            aria-hidden="true"
+            className="fixed inset-0 z-[55] bg-black/60 backdrop-blur-[2px] lg:hidden"
+          />
+        )}
+
+        {/* Right Sidebar (Modular Obsidian Cards on Desktop + Docked Sheet on Mobile / Slide-up Sheet in Listen mode) */}
         <aside
-          className={`flex min-h-0 flex-1 flex-col rounded-t-2xl border-t border-white/[0.08] bg-[#121216] lg:flex-none lg:gap-3 lg:rounded-none lg:border-t-0 lg:bg-transparent ${
-            isTheaterMode
-              ? "lg:hidden"
-              : "lg:w-1/4 lg:min-w-[300px]"
+          className={`${
+            stageMode === "listen"
+              ? isListenMobileSheetOpen
+                ? "fixed inset-x-0 bottom-0 z-[60] flex h-[min(78dvh,640px)] flex-col rounded-t-3xl border-t border-white/15 bg-[#121216] shadow-2xl lg:static lg:z-auto lg:h-auto lg:rounded-none lg:border-t-0 lg:bg-transparent lg:shadow-none"
+                : "hidden lg:flex lg:flex-col"
+              : "flex min-h-0 flex-1 flex-col rounded-t-2xl border-t border-white/[0.08] bg-[#121216]"
+          } lg:flex-none lg:gap-3 lg:rounded-none lg:border-t-0 lg:bg-transparent ${
+            isTheaterMode ? "lg:hidden" : "lg:w-1/4 lg:min-w-[300px]"
           }`}
         >
-          {/* Interactive Mobile Sheet Expand / Collapse Handle */}
-          <button
-            type="button"
-            onClick={() => setIsChatExpanded((prev) => !prev)}
-            aria-label={effectiveChatExpanded ? "Collapse chat" : "Expand chat"}
-            title={effectiveChatExpanded ? "Collapse chat" : "Expand chat"}
-            className="mx-auto flex w-full shrink-0 items-center justify-center gap-1.5 py-1.5 text-zinc-500 transition hover:text-zinc-300 lg:hidden"
-          >
-            <span className="h-1 w-10 rounded-full bg-white/20" />
-            {effectiveChatExpanded ? (
-              <ChevronDown className="h-3.5 w-3.5 text-amber-400" />
-            ) : (
-              <ChevronUp className="h-3.5 w-3.5" />
-            )}
-          </button>
-
-          {/* Mobile Underline Tab Bar (< lg) */}
-          <div className="flex shrink-0 border-b border-white/[0.08] px-3 lg:hidden">
+          {/* Interactive Mobile Sheet Expand / Collapse Handle (non-listen modes only) */}
+          {stageMode !== "listen" && (
             <button
               type="button"
-              onClick={() => setMobileTab("chat")}
-              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2 text-xs transition ${
+              onClick={() => setIsChatExpanded((prev) => !prev)}
+              aria-label={effectiveChatExpanded ? "Collapse chat" : "Expand chat"}
+              title={effectiveChatExpanded ? "Collapse chat" : "Expand chat"}
+              className="mx-auto flex w-full shrink-0 items-center justify-center gap-1.5 py-1.5 text-zinc-500 transition hover:text-zinc-300 lg:hidden"
+            >
+              <span className="h-1 w-10 rounded-full bg-white/20" />
+              {effectiveChatExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          {/* Mobile Underline Tab Bar (< lg) */}
+          <div className="flex shrink-0 items-center border-b border-white/[0.08] px-3 lg:hidden">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileTab("chat");
+                setListenUnreadCount(0);
+              }}
+              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2.5 text-xs transition ${
                 mobileTab === "chat"
                   ? "border-amber-500 font-semibold text-white"
                   : "border-transparent font-medium text-zinc-400 hover:text-zinc-200"
@@ -3754,7 +3827,7 @@ function TheaterContent({
             <button
               type="button"
               onClick={() => setMobileTab("participants")}
-              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2 text-xs transition ${
+              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2.5 text-xs transition ${
                 mobileTab === "participants"
                   ? "border-amber-500 font-semibold text-white"
                   : "border-transparent font-medium text-zinc-400 hover:text-zinc-200"
@@ -3763,6 +3836,16 @@ function TheaterContent({
               <Users className="h-3.5 w-3.5 text-amber-500" />
               Participants ({onlineCount})
             </button>
+            {stageMode === "listen" && (
+              <button
+                type="button"
+                onClick={() => setIsListenMobileSheetOpen(false)}
+                aria-label="Close chat sheet"
+                className="ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-400 transition hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
           </div>
 
           {/* Participants Modular Card (compact, max-h ~38% on desktop) */}

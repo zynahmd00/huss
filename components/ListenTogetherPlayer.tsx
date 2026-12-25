@@ -22,7 +22,6 @@ import {
   Link2,
   ListMusic,
   Lock,
-  Maximize2,
   Pause,
   Play,
   Plus,
@@ -62,7 +61,6 @@ const DRIFT_THRESHOLD_SEC = 0.9;
 
 type TrackKind = "youtube" | "direct" | "local";
 type RepeatMode = "off" | "one" | "all";
-type ViewMode = "song" | "video";
 type MobilePanel = "player" | "queue";
 type AddTab = "link" | "local";
 
@@ -168,7 +166,6 @@ export default function ListenTogetherPlayer({
   const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
   const [shuffle, setShuffle] = useState(false);
   const [allowGuestsControl, setAllowGuestsControl] = useState(true);
-  const [viewMode, setViewMode] = useState<ViewMode>("song");
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("player");
 
   // Add Track sheet + Share popover + Mobile volume popover
@@ -190,7 +187,6 @@ export default function ListenTogetherPlayer({
   const [pasteHint, setPasteHint] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [isLoadingMeta, setIsLoadingMeta] = useState(false);
-  const [artworkLoaded, setArtworkLoaded] = useState(false);
   const [isReceivingLocalAudio, setIsReceivingLocalAudio] = useState(false);
   const [isPublishingLocalAudio, setIsPublishingLocalAudio] = useState(false);
   const [localAudioUrl, setLocalAudioUrl] = useState<string | null>(null);
@@ -202,14 +198,10 @@ export default function ListenTogetherPlayer({
   const progressPercent =
     duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
 
-  const nextUpTrack = (() => {
-    if (queue.length === 0) return null;
-    if (!currentTrack) return queue[0];
-    const idx = queue.findIndex((item) => item.id === currentTrack.id);
-    if (idx >= 0 && idx < queue.length - 1) return queue[idx + 1];
-    if (repeatMode === "all" && queue.length > 0) return queue[0];
-    return queue.find((item) => item.id !== currentTrack.id) ?? null;
-  })();
+  const upcomingQueue = currentTrack
+    ? queue.filter((item) => item.id !== currentTrack.id)
+    : queue;
+  const upcomingCount = upcomingQueue.length;
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
@@ -281,12 +273,6 @@ export default function ListenTogetherPlayer({
   useEffect(() => {
     hostIdentityRef.current = hostIdentity;
   }, [hostIdentity]);
-
-  // Reset artwork skeleton whenever track changes
-  useEffect(() => {
-    const id = window.setTimeout(() => setArtworkLoaded(false), 0);
-    return () => window.clearTimeout(id);
-  }, [currentTrack?.id, currentTrack?.thumbnailUrl]);
 
   // Cleanly stop & unpublish ONLY "huss-music-audio" (never touches Microphone or ScreenShareAudio)
   const stopLocalAudioBroadcast = useCallback(async () => {
@@ -889,7 +875,7 @@ export default function ListenTogetherPlayer({
     applySeekInternal,
   ]);
 
-  // Persistent YouTube IFrame API: instantiate ONLY when activeYoutubeId changes (NEVER on viewMode change!)
+  // Persistent YouTube IFrame API: instantiate ONLY when activeYoutubeId changes
   useEffect(() => {
     if (!activeYoutubeId || !ytContainerRef.current) {
       if (ytPlayerRef.current) {
@@ -1717,15 +1703,15 @@ export default function ListenTogetherPlayer({
           onClick={() =>
             setMobilePanel((p) => (p === "player" ? "queue" : "player"))
           }
-          aria-label={mobilePanel === "player" ? "Open queue" : "Back to player"}
+          aria-label={mobilePanel === "player" ? "Queue" : "Back to player"}
           className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/12 bg-white/[0.03] text-zinc-200 transition hover:bg-white/[0.08]"
         >
           {mobilePanel === "player" ? (
             <>
               <ListMusic className="h-4 w-4" />
-              {queue.length > 0 && (
+              {upcomingCount > 0 && (
                 <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
-                  {queue.length}
+                  {upcomingCount}
                 </span>
               )}
             </>
@@ -1734,31 +1720,59 @@ export default function ListenTogetherPlayer({
           )}
         </button>
 
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-xs text-zinc-400">
-            {mobilePanel === "player" ? "Current Track" : "Up Next"}
-          </span>
-          {activeYoutubeId && mobilePanel === "player" && (
-            <div className="flex items-center rounded-full border border-white/10 bg-white/[0.04] p-0.5">
-              {(["song", "video"] as ViewMode[]).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setViewMode(m)}
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold capitalize transition ${
-                    viewMode === m
-                      ? "bg-white text-[#0d0d11]"
-                      : "text-zinc-400"
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <span className="truncate text-xs font-medium text-zinc-400">
+          {mobilePanel === "player" ? "Now Playing" : "Queue"}
+        </span>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Compact Music Volume Popover in header */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setShowShareMenu(false);
+                setShowMobileVolume((v) => !v);
+              }}
+              aria-label="Music volume"
+              className={hairlineBtn}
+            >
+              {musicMuted || musicVolume === 0 ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+            {showMobileVolume && (
+              <div className="absolute right-0 top-11 z-40 flex items-center gap-2 rounded-full border border-white/15 bg-[#14141a]/95 px-3 py-2 shadow-2xl backdrop-blur-xl">
+                <button
+                  type="button"
+                  onClick={() => setMusicMuted((m) => !m)}
+                  aria-label={musicMuted ? "Unmute music" : "Mute music"}
+                  className="text-zinc-300"
+                >
+                  {musicMuted || musicVolume === 0 ? (
+                    <VolumeX className="h-3.5 w-3.5" />
+                  ) : (
+                    <Volume2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={musicMuted ? 0 : musicVolume}
+                  onChange={(e) => {
+                    setMusicMuted(false);
+                    setMusicVolume(Number(e.target.value));
+                  }}
+                  aria-label="Music volume slider"
+                  className="h-1 w-24 cursor-pointer accent-rose-400"
+                />
+              </div>
+            )}
+          </div>
+
           {isVerifiedHost && (
             <button
               type="button"
@@ -1780,7 +1794,10 @@ export default function ListenTogetherPlayer({
           <div className="relative">
             <button
               type="button"
-              onClick={() => setShowShareMenu((v) => !v)}
+              onClick={() => {
+                setShowMobileVolume(false);
+                setShowShareMenu((v) => !v);
+              }}
               aria-label="Copy room code or link"
               className={hairlineBtn}
             >
@@ -1849,12 +1866,8 @@ export default function ListenTogetherPlayer({
 
       {/* Main Content Area */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:grid lg:grid-cols-[minmax(0,1fr)_320px] lg:gap-4 lg:p-4">
-        {/* Left Stage (Player + Single Persistent YouTube Mount) */}
-        <div
-          className={`relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0d0d11] lg:flex lg:rounded-2xl lg:border lg:border-white/[0.06] ${
-            mobilePanel === "queue" ? "flex lg:flex" : "flex"
-          }`}
-        >
+        {/* Left Stage (Audio-first player + Non-overlapping persistent YouTube card below controls) */}
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0d0d11] lg:rounded-2xl lg:border lg:border-white/[0.06]">
           {/* Ambient Artwork Glow behind player (cross-fade opacity only, never opaque black) */}
           {currentTrack?.thumbnailUrl && (
             <div
@@ -1873,59 +1886,9 @@ export default function ListenTogetherPlayer({
             </div>
           )}
 
-          {/* SINGLE PERSISTENT YOUTUBE IFRAME CONTAINER — NEVER UNMOUNTED ON Song <-> Video TOGGLE */}
-          {activeYoutubeId && (
-            <div
-              className={`z-20 overflow-hidden border border-white/15 bg-black shadow-2xl transition-all duration-300 ease-out ${
-                viewMode === "video"
-                  ? "absolute inset-x-3 bottom-[120px] top-12 rounded-2xl lg:inset-x-8 lg:bottom-[138px] lg:top-14"
-                  : "absolute bottom-[68px] right-3 aspect-video w-[124px] rounded-xl lg:bottom-4 lg:right-4 lg:w-[210px]"
-              } ${
-                mobilePanel === "queue"
-                  ? "pointer-events-none opacity-0 lg:pointer-events-auto lg:opacity-100"
-                  : "opacity-100"
-              }`}
-            >
-              <div ref={ytContainerRef} className="h-full w-full" />
-              {viewMode === "song" && (
-                <button
-                  type="button"
-                  onClick={() => setViewMode("video")}
-                  aria-label="Expand to video mode"
-                  title="Expand video"
-                  className="absolute right-1.5 top-1.5 z-10 flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md transition hover:bg-black/85"
-                >
-                  <Maximize2 className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Desktop Song | Video Toggle */}
-          {activeYoutubeId && (
-            <div className="relative z-10 hidden shrink-0 justify-center pt-3 lg:flex">
-              <div className="flex items-center rounded-full border border-white/10 bg-white/[0.04] p-0.5 backdrop-blur-md">
-                {(["song", "video"] as ViewMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setViewMode(m)}
-                    className={`rounded-full px-3.5 py-1 text-[11px] font-semibold capitalize transition ${
-                      viewMode === m
-                        ? "bg-white text-[#0d0d11]"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Mobile Queue Panel overlay inside left stage on < lg */}
+          {/* Mobile Queue Panel overlay inside left stage on < lg (keeps YT iframe mounted underneath at non-zero size) */}
           {mobilePanel === "queue" && (
-            <div className="relative z-30 flex h-full min-h-0 flex-col bg-[#0d0d11] lg:hidden">
+            <div className="absolute inset-0 z-30 flex min-h-0 flex-col bg-[#0d0d11] lg:hidden">
               <div className="flex shrink-0 items-center justify-between px-4 pb-1 pt-3">
                 <h2 className="font-heading text-lg tracking-tight">
                   <span className="font-semibold text-zinc-100">Up</span>{" "}
@@ -1953,163 +1916,76 @@ export default function ListenTogetherPlayer({
             </div>
           )}
 
-          {/* Player Body */}
+          {/* Scrollable Player Body: main audio-first canvas fills viewport; quiet YouTube card sits strictly BELOW controls */}
           <div
-            className={`relative z-10 flex min-h-0 flex-1 flex-col items-center justify-between px-4 pb-2 pt-2 lg:pb-4 ${
-              mobilePanel === "queue" ? "hidden lg:flex" : "flex"
-            }`}
+            className="relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto"
+            style={{ overscrollBehaviorY: "contain" }}
           >
-            {!currentTrack ? (
-              renderEmptyState(true)
-            ) : viewMode === "video" && activeYoutubeId ? (
-              /* Video Mode: persistent YT iframe fills the upper area; title + scrubber + transport sit below */
-              <div className="mt-auto flex w-full max-w-lg flex-col items-center gap-2 pb-1">
-                <div className="w-full text-center">
-                  <h3 className="truncate font-heading text-sm font-semibold text-white">
-                    {currentTrack.title}
-                  </h3>
-                  <p className="text-[11px] text-zinc-400">
-                    Added by {currentTrack.addedBy}
-                  </p>
-                </div>
-                <div className="flex w-full items-center gap-2 font-mono text-[10px] tabular-nums text-zinc-400">
-                  <span className="text-zinc-200">
-                    {formatTime(currentTime)}
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={duration || 0}
-                    step={0.5}
-                    disabled={!canControl || !duration}
-                    value={Math.min(currentTime, duration || 0)}
-                    onChange={(e) => handleSeek(Number(e.target.value))}
-                    className="huss-seekbar flex-1 cursor-pointer disabled:opacity-40"
-                  />
-                  <span>{formatTime(duration)}</span>
-                </div>
-                {renderTransportRow(true)}
-              </div>
-            ) : (
-              /* Song Mode: Editorial Scalloped Ring + Centered Title + Minimalist Transport */
-              <>
-                {/* Timestamp above ring */}
-                <div className="shrink-0 pt-1 font-mono text-[11px] tabular-nums tracking-wider">
-                  <span className="text-zinc-100">
-                    {formatTime(currentTime)}
-                  </span>
-                  <span className="mx-1.5 text-zinc-600">|</span>
-                  <span className="text-zinc-500">{formatTime(duration)}</span>
-                </div>
+            {/* Primary Audio-First Player Canvas */}
+            <div className="flex min-h-full w-full shrink-0 flex-col items-center justify-between px-4 pb-16 pt-3 lg:pb-5 lg:pt-4">
+              {!currentTrack ? (
+                renderEmptyState(true)
+              ) : (
+                <>
+                  {/* Timestamp above ring */}
+                  <div className="shrink-0 font-mono text-[11px] tabular-nums tracking-wider">
+                    <span className="text-zinc-100">
+                      {formatTime(currentTime)}
+                    </span>
+                    <span className="mx-1.5 text-zinc-600">|</span>
+                    <span className="text-zinc-500">
+                      {formatTime(duration)}
+                    </span>
+                  </div>
 
-                {/* Responsive Scalloped Artwork Ring */}
-                <div className="flex min-h-0 flex-1 items-center justify-center py-1">
-                  <ScallopedArtworkPlayer
-                    artworkUrl={currentTrack.thumbnailUrl}
-                    title={currentTrack.title}
-                    currentTime={currentTime}
-                    duration={duration}
-                    playing={playing}
-                    canSeek={canControl}
-                    artworkLoaded={artworkLoaded}
-                    onArtworkLoad={() => setArtworkLoaded(true)}
-                    onSeek={handleSeek}
-                    className="h-full max-h-[230px] w-auto max-w-[230px] sm:max-h-[260px] sm:max-w-[260px] lg:max-h-[300px] lg:max-w-[300px]"
-                  />
-                </div>
+                  {/* Responsive Scalloped Artwork Ring */}
+                  <div className="flex min-h-0 flex-1 items-center justify-center py-2">
+                    <ScallopedArtworkPlayer
+                      artworkUrl={currentTrack.thumbnailUrl}
+                      title={currentTrack.title}
+                      currentTime={currentTime}
+                      duration={duration}
+                      playing={playing}
+                      canSeek={canControl}
+                      onSeek={handleSeek}
+                      className="h-full max-h-[250px] w-auto max-w-[250px] sm:max-h-[280px] sm:max-w-[280px] lg:max-h-[310px] lg:max-w-[310px]"
+                    />
+                  </div>
 
-                {/* Track Title + Added by */}
-                <div className="shrink-0 max-w-md px-2 text-center">
-                  <div className="flex items-center justify-center gap-2">
-                    {playing && (
-                      <span
-                        aria-hidden="true"
-                        className="inline-flex h-3 items-end gap-0.5"
-                      >
-                        <span className="huss-eq-bar h-3 w-0.5 rounded-full bg-rose-400 [animation-delay:0ms]" />
-                        <span className="huss-eq-bar h-3 w-0.5 rounded-full bg-rose-400 [animation-delay:200ms]" />
-                        <span className="huss-eq-bar h-3 w-0.5 rounded-full bg-rose-400 [animation-delay:400ms]" />
-                      </span>
-                    )}
-                    <h3 className="line-clamp-2 font-heading text-base font-semibold tracking-tight text-white lg:text-lg">
+                  {/* Centered Track Title + Inline Equalizer next to Added by */}
+                  <div className="w-full max-w-md shrink-0 px-6 text-center">
+                    <h3 className="line-clamp-2 font-heading text-base font-semibold leading-snug tracking-tight text-white lg:text-lg">
                       {currentTrack.title}
                     </h3>
+                    <div className="mt-1 flex items-center justify-center gap-2 text-[11px] text-zinc-400">
+                      {playing && (
+                        <span
+                          aria-hidden="true"
+                          className="inline-flex h-2.5 shrink-0 items-end gap-0.5"
+                        >
+                          <span className="huss-eq-bar h-2.5 w-0.5 rounded-full bg-rose-400 [animation-delay:0ms]" />
+                          <span className="huss-eq-bar h-2.5 w-0.5 rounded-full bg-rose-400 [animation-delay:200ms]" />
+                          <span className="huss-eq-bar h-2.5 w-0.5 rounded-full bg-rose-400 [animation-delay:400ms]" />
+                        </span>
+                      )}
+                      <span className="truncate">
+                        Added by {currentTrack.addedBy}
+                      </span>
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-[11px] text-zinc-400">
-                    Added by {currentTrack.addedBy}
-                  </p>
-                </div>
 
-                {/* Transport Row */}
-                <div className="shrink-0 pt-2">{renderTransportRow(false)}</div>
+                  {/* Transport Row (all 5 buttons symmetrically centered, zero overlap) */}
+                  <div className="shrink-0 pt-3">{renderTransportRow(false)}</div>
 
-                {/* Desktop Local Volume Slider */}
-                <div className="hidden shrink-0 items-center gap-2 pt-2 lg:flex">
-                  <button
-                    type="button"
-                    onClick={() => setMusicMuted((m) => !m)}
-                    aria-label={musicMuted ? "Unmute music" : "Mute music"}
-                    className="rounded-full p-1 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
-                  >
-                    {musicMuted || musicVolume === 0 ? (
-                      <VolumeX className="h-3.5 w-3.5" />
-                    ) : (
-                      <Volume2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={musicMuted ? 0 : musicVolume}
-                    onChange={(e) => {
-                      setMusicMuted(false);
-                      setMusicVolume(Number(e.target.value));
-                    }}
-                    aria-label="Music volume"
-                    className="h-1 w-28 cursor-pointer accent-rose-400"
-                  />
-                </div>
-              </>
-            )}
-
-            {/* Mobile Slim Bottom Up-Next Peek Bar + 1-tap Volume Popover */}
-            <div className="mt-2 flex h-11 w-full shrink-0 items-center justify-between gap-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 backdrop-blur-md lg:hidden">
-              <button
-                type="button"
-                onClick={() => setMobilePanel("queue")}
-                className="flex min-w-0 flex-1 items-center gap-2 text-left"
-              >
-                <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Up Next
-                </span>
-                <span className="truncate text-xs text-zinc-200">
-                  {nextUpTrack ? nextUpTrack.title : "Add a track to queue"}
-                </span>
-              </button>
-
-              <div className="relative flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setShowMobileVolume((v) => !v)}
-                  aria-label="Music volume"
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.03] text-zinc-300"
-                >
-                  {musicMuted || musicVolume === 0 ? (
-                    <VolumeX className="h-3.5 w-3.5" />
-                  ) : (
-                    <Volume2 className="h-3.5 w-3.5" />
-                  )}
-                </button>
-                {showMobileVolume && (
-                  <div className="absolute bottom-10 right-0 z-40 flex items-center gap-2 rounded-full border border-white/15 bg-[#14141a]/95 px-3 py-2 shadow-2xl backdrop-blur-xl">
+                  {/* Desktop Local Volume Slider */}
+                  <div className="hidden shrink-0 items-center gap-2 pt-3 lg:flex">
                     <button
                       type="button"
                       onClick={() => setMusicMuted((m) => !m)}
-                      className="text-zinc-300"
+                      aria-label={musicMuted ? "Unmute music" : "Mute music"}
+                      className="rounded-full p-1 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
                     >
-                      {musicMuted ? (
+                      {musicMuted || musicVolume === 0 ? (
                         <VolumeX className="h-3.5 w-3.5" />
                       ) : (
                         <Volume2 className="h-3.5 w-3.5" />
@@ -2126,20 +2002,36 @@ export default function ListenTogetherPlayer({
                         setMusicVolume(Number(e.target.value));
                       }}
                       aria-label="Music volume"
-                      className="h-1 w-24 cursor-pointer accent-rose-400"
+                      className="h-1 w-28 cursor-pointer accent-rose-400"
                     />
                   </div>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setMobilePanel("queue")}
-                  aria-label="Expand queue"
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.03] text-zinc-300"
-                >
-                  <Maximize2 className="h-3 w-3" />
-                </button>
-              </div>
+                </>
+              )}
             </div>
+
+            {/* SINGLE PERSISTENT YOUTUBE EMBED CARD — strictly BELOW main controls, non-overlapping & visible */}
+            {activeYoutubeId && (
+              <div className="flex w-full shrink-0 justify-center px-4 pb-20 pt-2 lg:pb-6">
+                <div className="w-full max-w-[320px] rounded-2xl border border-white/[0.08] bg-[#111117]/90 p-2.5 shadow-xl">
+                  <div className="mb-2 flex items-center justify-between px-1">
+                    <span className="inline-flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          playing ? "bg-rose-400" : "bg-zinc-600"
+                        }`}
+                      />
+                      Audio source · YouTube
+                    </span>
+                    <span className="text-[10px] text-zinc-500">
+                      Keep tab active
+                    </span>
+                  </div>
+                  <div className="aspect-video w-full overflow-hidden rounded-xl border border-white/10 bg-black">
+                    <div ref={ytContainerRef} className="h-full w-full" />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -2151,9 +2043,11 @@ export default function ListenTogetherPlayer({
                 <span className="font-semibold text-zinc-100">Up</span>{" "}
                 <span className="font-light text-zinc-400">Next</span>
               </h2>
-              <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                {queue.length}
-              </span>
+              {upcomingCount > 0 && (
+                <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                  {upcomingCount}
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-1.5">
               {canControl && queue.length > 0 && (

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Check, Music } from "lucide-react";
+import { Check, Headphones, Music } from "lucide-react";
 
 const VIEWBOX_SIZE = 320;
 const CENTER = VIEWBOX_SIZE / 2;
@@ -11,21 +11,24 @@ function buildScallopedPath(
   baseRadius: number,
   amplitude: number,
   lobes = LOBES,
-  samples = 64
+  samples = 64,
+  normalized = false
 ): string {
+  const scale = normalized ? VIEWBOX_SIZE : 1;
+  const digits = normalized ? 5 : 2;
   const pts: Array<{ x: number; y: number }> = [];
   for (let i = 0; i < samples; i++) {
     // Start at -90deg (12 o'clock) so progress advances clockwise from the top
     const angle = (i / samples) * Math.PI * 2 - Math.PI / 2;
     const r = baseRadius + amplitude * Math.cos(lobes * (angle + Math.PI / 2));
     pts.push({
-      x: CENTER + r * Math.cos(angle),
-      y: CENTER + r * Math.sin(angle),
+      x: (CENTER + r * Math.cos(angle)) / scale,
+      y: (CENTER + r * Math.sin(angle)) / scale,
     });
   }
 
   // Closed Catmull-Rom to cubic Bezier spline for organic smooth curves
-  let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  let d = `M ${pts[0].x.toFixed(digits)} ${pts[0].y.toFixed(digits)}`;
   for (let i = 0; i < samples; i++) {
     const p0 = pts[(i - 1 + samples) % samples];
     const p1 = pts[i];
@@ -37,7 +40,7 @@ function buildScallopedPath(
     const cp2x = p2.x - (p3.x - p1.x) / 6;
     const cp2y = p2.y - (p3.y - p1.y) / 6;
 
-    d += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+    d += ` C ${cp1x.toFixed(digits)} ${cp1y.toFixed(digits)}, ${cp2x.toFixed(digits)} ${cp2y.toFixed(digits)}, ${p2.x.toFixed(digits)} ${p2.y.toFixed(digits)}`;
   }
   return d + " Z";
 }
@@ -52,7 +55,13 @@ function getFallbackPoint(percent: number, baseRadius: number, amplitude: number
   };
 }
 
+function useSafeClipId(prefix: string): string {
+  const rawId = useId();
+  return `${prefix}-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+}
+
 const ART_PATH = buildScallopedPath(124, 6.5);
+const ART_PATH_NORM = buildScallopedPath(124, 6.5, LOBES, 64, true);
 const TRACK_PATH = buildScallopedPath(138, 7);
 
 export function ScallopedThumb({
@@ -66,54 +75,83 @@ export function ScallopedThumb({
   active?: boolean;
   className?: string;
 }) {
-  const clipId = useId();
+  const clipId = useSafeClipId("huss-thumb-clip");
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [errorSrc, setErrorSrc] = useState<string | null>(null);
+  const showImage = Boolean(src && errorSrc !== src);
+
   return (
     <div className={`relative shrink-0 ${className}`}>
+      {/* Non-display:none SVG defs for CSS objectBoundingBox clip-path */}
+      <svg
+        aria-hidden="true"
+        width="0"
+        height="0"
+        className="pointer-events-none absolute h-0 w-0 overflow-hidden"
+      >
+        <defs>
+          <clipPath id={clipId} clipPathUnits="objectBoundingBox">
+            <path d={ART_PATH_NORM} />
+          </clipPath>
+        </defs>
+      </svg>
+
+      {/* Base scalloped fill + border */}
       <svg
         viewBox={`0 0 ${VIEWBOX_SIZE} ${VIEWBOX_SIZE}`}
         role={alt ? "img" : undefined}
         aria-label={alt || undefined}
         aria-hidden={!alt}
-        className="h-full w-full"
+        className="pointer-events-none absolute inset-0 z-0 h-full w-full"
       >
-        <defs>
-          <clipPath id={clipId}>
-            <path d={ART_PATH} />
-          </clipPath>
-        </defs>
         <path
           d={ART_PATH}
-          fill="#181920"
+          fill={showImage ? "#181920" : "rgba(244,63,94,0.14)"}
           stroke={active ? "rgba(251,113,133,0.75)" : "rgba(255,255,255,0.12)"}
           strokeWidth={active ? 10 : 6}
         />
-        {src ? (
-          <image
-            href={src}
-            x={CENTER - 134}
-            y={CENTER - 134}
-            width={268}
-            height={268}
-            preserveAspectRatio="xMidYMid slice"
-            clipPath={`url(#${clipId})`}
-          />
-        ) : (
-          <g clipPath={`url(#${clipId})`}>
-            <rect
-              x={0}
-              y={0}
-              width={VIEWBOX_SIZE}
-              height={VIEWBOX_SIZE}
-              fill="rgba(244,63,94,0.16)"
-            />
-          </g>
-        )}
       </svg>
-      {!src && (
-        <Music className="pointer-events-none absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
+
+      {/* HTML <img> clipped reliably to the exact scalloped shape */}
+      {showImage ? (
+        <div
+          className="absolute inset-0 z-10 overflow-hidden"
+          style={{
+            clipPath: `url(#${clipId})`,
+            WebkitClipPath: `url(#${clipId})`,
+          }}
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            ref={imgRef}
+            src={src}
+            alt={alt}
+            onError={() => setErrorSrc(src ?? null)}
+            className="h-full w-full object-cover object-center"
+          />
+        </div>
+      ) : (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+          <Music className="h-4 w-4 text-rose-300" />
+        </div>
       )}
+
+      {/* Outer crisp ring stroke above artwork edge */}
+      <svg
+        viewBox={`0 0 ${VIEWBOX_SIZE} ${VIEWBOX_SIZE}`}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-20 h-full w-full"
+      >
+        <path
+          d={ART_PATH}
+          fill="none"
+          stroke={active ? "rgba(251,113,133,0.85)" : "rgba(255,255,255,0.14)"}
+          strokeWidth={active ? 9 : 5}
+        />
+      </svg>
+
       {active && (
-        <span className="pointer-events-none absolute bottom-0 right-0 flex h-3.5 w-3.5 items-center justify-center rounded-full border border-[#0d0d11] bg-rose-500 text-white">
+        <span className="pointer-events-none absolute bottom-0 right-0 z-30 flex h-3.5 w-3.5 items-center justify-center rounded-full border border-[#0d0d11] bg-rose-500 text-white">
           <Check className="h-2 w-2" strokeWidth={3} />
         </span>
       )}
@@ -128,8 +166,8 @@ interface ScallopedArtworkPlayerProps {
   duration: number;
   playing: boolean;
   canSeek: boolean;
-  artworkLoaded: boolean;
-  onArtworkLoad: () => void;
+  artworkLoaded?: boolean;
+  onArtworkLoad?: () => void;
   onSeek: (seconds: number) => void;
   className?: string;
 }
@@ -141,15 +179,33 @@ export default function ScallopedArtworkPlayer({
   duration,
   playing,
   canSeek,
-  artworkLoaded,
   onArtworkLoad,
   onSeek,
   className = "",
 }: ScallopedArtworkPlayerProps) {
-  const clipId = useId();
+  const clipId = useSafeClipId("huss-artwork-clip");
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const trackPathRef = useRef<SVGPathElement | null>(null);
   const draggingRef = useRef(false);
+
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const [errorSrc, setErrorSrc] = useState<string | null>(null);
+
+  const hasValidArtwork = Boolean(artworkUrl && errorSrc !== artworkUrl);
+  const isArtworkReady = Boolean(hasValidArtwork && loadedSrc === artworkUrl);
+
+  // Immediately reveal cached/already-complete thumbnails on mount or track change
+  useEffect(() => {
+    if (!artworkUrl) return;
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      queueMicrotask(() => {
+        setLoadedSrc(artworkUrl);
+        onArtworkLoad?.();
+      });
+    }
+  }, [artworkUrl, onArtworkLoad]);
 
   const progressPercent =
     duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
@@ -190,7 +246,7 @@ export default function ScallopedArtworkPlayer({
 
   const fallbackHaloStyle = useMemo(
     () => ({
-      opacity: playing ? 0.5 : 0.25,
+      opacity: playing ? 0.52 : 0.28,
     }),
     [playing]
   );
@@ -201,6 +257,20 @@ export default function ScallopedArtworkPlayer({
         canSeek && duration > 0 ? "cursor-pointer" : "cursor-default"
       } ${className}`}
     >
+      {/* Non-display:none SVG defs for CSS objectBoundingBox clip-path */}
+      <svg
+        aria-hidden="true"
+        width="0"
+        height="0"
+        className="pointer-events-none absolute h-0 w-0 overflow-hidden"
+      >
+        <defs>
+          <clipPath id={clipId} clipPathUnits="objectBoundingBox">
+            <path d={ART_PATH_NORM} />
+          </clipPath>
+        </defs>
+      </svg>
+
       {/* Hidden accessible range input synced to the same seek handler */}
       <input
         type="range"
@@ -223,6 +293,54 @@ export default function ScallopedArtworkPlayer({
         }`}
       />
 
+      {/* Layer 0: Scalloped dark fallback fill */}
+      <svg
+        aria-hidden="true"
+        viewBox={`0 0 ${VIEWBOX_SIZE} ${VIEWBOX_SIZE}`}
+        className="pointer-events-none absolute inset-0 z-0 h-full w-full overflow-visible"
+      >
+        <path
+          d={ART_PATH}
+          fill="#15151b"
+          stroke="rgba(255,255,255,0.08)"
+          strokeWidth="1"
+        />
+      </svg>
+
+      {/* Layer 1: HTML <img> clipped reliably via sanitized objectBoundingBox clipPath */}
+      <div
+        className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
+        style={{
+          clipPath: `url(#${clipId})`,
+          WebkitClipPath: `url(#${clipId})`,
+        }}
+      >
+        {hasValidArtwork ? (
+          <>
+            {!isArtworkReady && <div className="huss-skeleton absolute inset-0" />}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              ref={imgRef}
+              key={artworkUrl}
+              src={artworkUrl}
+              alt={title}
+              onLoad={() => {
+                setLoadedSrc(artworkUrl ?? null);
+                onArtworkLoad?.();
+              }}
+              onError={() => setErrorSrc(artworkUrl ?? null)}
+              className="relative z-10 h-full w-full object-cover object-center transition-opacity duration-200"
+              style={{ opacity: isArtworkReady ? 1 : 0 }}
+            />
+          </>
+        ) : (
+          <div className="flex h-full w-full items-center justify-center bg-[#15151b]">
+            <Headphones className="h-12 w-12 text-rose-300/75" />
+          </div>
+        )}
+      </div>
+
+      {/* Layer 2: Scalloped hairline border, outer wavy progress ring, thumb dot & scrub capture */}
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VIEWBOX_SIZE} ${VIEWBOX_SIZE}`}
@@ -247,52 +365,15 @@ export default function ScallopedArtworkPlayer({
         onPointerCancel={() => {
           draggingRef.current = false;
         }}
-        className="relative z-10 h-full w-full touch-none overflow-visible"
+        className="relative z-20 h-full w-full touch-none overflow-visible"
       >
-        <defs>
-          <clipPath id={clipId}>
-            <path d={ART_PATH} />
-          </clipPath>
-        </defs>
-
-        {/* Inner scalloped artwork background */}
+        {/* Subtle edge stroke framing the clipped artwork */}
         <path
           d={ART_PATH}
-          fill="#15151b"
-          stroke="rgba(255,255,255,0.08)"
+          fill="none"
+          stroke="rgba(255,255,255,0.10)"
           strokeWidth="1"
         />
-
-        {/* Artwork or fallback icon inside scalloped clipPath */}
-        {artworkUrl ? (
-          <>
-            {!artworkLoaded && (
-              <foreignObject
-                x={CENTER - 134}
-                y={CENTER - 134}
-                width={268}
-                height={268}
-                clipPath={`url(#${clipId})`}
-              >
-                <div className="huss-skeleton h-full w-full" />
-              </foreignObject>
-            )}
-            <image
-              href={artworkUrl}
-              x={CENTER - 134}
-              y={CENTER - 134}
-              width={268}
-              height={268}
-              preserveAspectRatio="xMidYMid slice"
-              clipPath={`url(#${clipId})`}
-              onLoad={onArtworkLoad}
-              style={{
-                opacity: artworkLoaded ? 1 : 0,
-                transition: "opacity 240ms ease-out",
-              }}
-            />
-          </>
-        ) : null}
 
         {/* Outer concentric wavy base track */}
         <path
@@ -332,12 +413,6 @@ export default function ScallopedArtworkPlayer({
           strokeWidth="1.5"
         />
       </svg>
-
-      {!artworkUrl && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-          <Music className="h-12 w-12 text-rose-400/80" />
-        </div>
-      )}
     </div>
   );
 }
