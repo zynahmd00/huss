@@ -145,10 +145,10 @@ function isTypingInInput(target: EventTarget | null): boolean {
 
 interface TheaterContentProps {
   roomId: string;
-  userId: string;
   profile: UserProfile;
   onUpdateProfile: (next: UserProfile) => void;
   isHost: boolean;
+  hostIdentity?: string | null;
   isLocked?: boolean;
   roomPin?: string | null;
   onPinUpdated: (isLocked: boolean, pin: string | null) => void;
@@ -345,20 +345,17 @@ function ScreenShareStage({
 function parseParticipantMetadata(metadata?: string): {
   avatar?: string;
   displayName?: string;
-  isHost?: boolean;
 } {
   if (!metadata) return {};
   try {
     const parsed = JSON.parse(metadata) as {
       avatar?: unknown;
       displayName?: unknown;
-      isHost?: unknown;
     };
     return {
       avatar: typeof parsed.avatar === "string" ? parsed.avatar : undefined,
       displayName:
         typeof parsed.displayName === "string" ? parsed.displayName : undefined,
-      isHost: parsed.isHost === true,
     };
   } catch {
     return {};
@@ -371,12 +368,14 @@ function ParticipantAvatarTile({
   onEditOwnProfile,
   isLocallyMuted = false,
   onToggleLocalMute,
+  hostIdentity = null,
 }: {
   participant: Participant;
   cameraTrack?: ReturnType<typeof useTracks>[number];
   onEditOwnProfile?: () => void;
   isLocallyMuted?: boolean;
   onToggleLocalMute?: (identity: string) => void;
+  hostIdentity?: string | null;
 }) {
   const isSpeaking = useIsSpeaking(participant);
   const { localParticipant } = useLocalParticipant();
@@ -680,7 +679,7 @@ function ParticipantAvatarTile({
         <span className="truncate text-xs font-medium text-white">
           {displayName}
         </span>
-        {meta.isHost && (
+        {Boolean(hostIdentity && participant.identity === hostIdentity) && (
           <span className="shrink-0 rounded border border-[var(--huss-accent)]/40 bg-[var(--huss-accent)]/20 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-[var(--huss-accent-light)]">
             Host
           </span>
@@ -694,10 +693,12 @@ function WebcamGrid({
   onEditOwnProfile,
   locallyMutedIds,
   onToggleLocalMute,
+  hostIdentity = null,
 }: {
   onEditOwnProfile: () => void;
   locallyMutedIds: Record<string, boolean>;
   onToggleLocalMute: (identity: string) => void;
+  hostIdentity?: string | null;
 }) {
   const participants = useParticipants();
   const cameraTracks = useTracks(
@@ -719,6 +720,7 @@ function WebcamGrid({
             onEditOwnProfile={p.isLocal ? onEditOwnProfile : undefined}
             isLocallyMuted={Boolean(locallyMutedIds[p.identity])}
             onToggleLocalMute={onToggleLocalMute}
+            hostIdentity={hostIdentity}
           />
         );
       })}
@@ -1543,10 +1545,10 @@ function FullscreenMessageToast({
 
 function TheaterContent({
   roomId,
-  userId,
   profile,
   onUpdateProfile,
   isHost,
+  hostIdentity = null,
   isLocked = false,
   roomPin = null,
   onPinUpdated,
@@ -2248,8 +2250,8 @@ function TheaterContent({
   const handleSaveRoomPin = async (nextPin: string | null) => {
     if (pinModalSaving) return;
     const cleaned = nextPin === null ? "" : nextPin.trim();
-    if (cleaned && !/^\d{4}$/.test(cleaned)) {
-      setPinModalError("PIN must be exactly 4 digits.");
+    if (cleaned && !/^[A-Za-z0-9]{4,8}$/.test(cleaned)) {
+      setPinModalError("PIN must be 4-8 letters or digits.");
       return;
     }
 
@@ -2261,7 +2263,6 @@ function TheaterContent({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           room: roomId,
-          userId,
           pin: cleaned || null,
         }),
       });
@@ -3638,6 +3639,7 @@ function TheaterContent({
                   onEditOwnProfile={() => setShowProfileModal(true)}
                   locallyMutedIds={locallyMutedIds}
                   onToggleLocalMute={handleToggleLocalMute}
+                  hostIdentity={hostIdentity}
                 />
               ) : (
                 <div className="grid grid-cols-2 gap-2.5 p-3">
@@ -3830,6 +3832,7 @@ function RoomPageInner() {
   const [mounted, setMounted] = useState(false);
   const [userId, setUserId] = useState<string>("");
   const [isHost, setIsHost] = useState(false);
+  const [hostIdentity, setHostIdentity] = useState<string | null>(null);
   const [profile, setProfile] = useState<UserProfile>({
     displayName: "",
     avatar: "preset:cinema-cat",
@@ -3932,13 +3935,6 @@ function RoomPageInner() {
         }
       }
 
-      let claimHost = false;
-      try {
-        claimHost = sessionStorage.getItem(`huss_creator_${roomId}`) === "1";
-      } catch {
-        claimHost = false;
-      }
-
       try {
         const res = await fetch("/api/livekit", {
           method: "POST",
@@ -3948,7 +3944,6 @@ function RoomPageInner() {
             username: displayName,
             avatar: profile.avatar,
             userId: resolvedUserId,
-            claimHost,
             ...(pinToSend ? { pin: pinToSend } : {}),
           }),
         });
@@ -3956,6 +3951,7 @@ function RoomPageInner() {
           token?: string;
           isLocked?: boolean;
           isHost?: boolean;
+          hostIdentity?: string | null;
           error?: string;
           code?: string;
         };
@@ -4004,6 +4000,9 @@ function RoomPageInner() {
           setPinError(null);
           setIsLocked(Boolean(data.isLocked));
           setIsHost(Boolean(data.isHost));
+          setHostIdentity(
+            typeof data.hostIdentity === "string" ? data.hostIdentity : null
+          );
           if (pinToSend) {
             setRoomPin(pinToSend);
             try {
@@ -4352,10 +4351,10 @@ function RoomPageInner() {
       >
         <TheaterContent
           roomId={roomId}
-          userId={userId}
           profile={profile}
           onUpdateProfile={handleUpdateProfile}
           isHost={isHost}
+          hostIdentity={hostIdentity}
           isLocked={isLocked}
           roomPin={roomPin}
           onPinUpdated={handlePinUpdated}
@@ -4376,7 +4375,6 @@ function RoomPageInner() {
     <div data-lk-theme="default" className="h-[100dvh] w-full overflow-hidden">
       <TheaterContent
         roomId={roomId}
-        userId={userId}
         profile={profile}
         onUpdateProfile={handleUpdateProfile}
         isHost={isHost}

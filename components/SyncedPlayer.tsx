@@ -106,6 +106,18 @@ declare global {
 
 const DRIFT_THRESHOLD_SECONDS = 1.5;
 
+function validateRemoteMediaUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function extractYouTubeId(rawUrl: string): string | null {
   try {
     const url = new URL(rawUrl);
@@ -358,18 +370,21 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
     (data: SyncPayload) => {
       isRemoteRef.current = true;
 
-      const urlChanged = Boolean(data.url && data.url !== mediaUrlRef.current);
-      if (urlChanged) {
+      const incomingUrl = data.url ? validateRemoteMediaUrl(data.url) : null;
+      const urlChanged = Boolean(
+        incomingUrl && incomingUrl !== mediaUrlRef.current
+      );
+      if (urlChanged && incomingUrl) {
         setPlayerError(null);
-        setMediaUrl(data.url);
-        setUrlInput(data.url);
+        setMediaUrl(incomingUrl);
+        setUrlInput(incomingUrl);
       }
 
       const latencySeconds = Math.max(0, (Date.now() - data.sentAt) / 1000);
       const targetTime =
         data.currentTime + (data.playing ? latencySeconds : 0);
 
-      const targetYtId = extractYouTubeId(data.url || mediaUrlRef.current);
+      const targetYtId = extractYouTubeId(incomingUrl || mediaUrlRef.current);
 
       if (targetYtId && ytPlayerRef.current && !urlChanged) {
         try {
@@ -607,13 +622,19 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
     const trimmed = urlInput.trim();
     if (!trimmed) return;
 
+    const safeUrl = validateRemoteMediaUrl(trimmed);
+    if (!safeUrl) {
+      setPlayerError("Only http:// and https:// video links are allowed.");
+      return;
+    }
+
     setPlayerError(null);
     isRemoteRef.current = false;
-    setMediaUrl(trimmed);
+    setMediaUrl(safeUrl);
     setPlaying(true);
 
     broadcastEvent("url", {
-      url: trimmed,
+      url: safeUrl,
       playing: true,
       currentTime: 0,
     });
