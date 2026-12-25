@@ -312,8 +312,23 @@ h3,
   }
 
   .huss-empty-enter,
-  .huss-fade-in {
+  .huss-fade-in,
+  .huss-eq-bar {
     animation: none;
+  }
+}
+
+.huss-eq-bar {
+  transform-origin: bottom center;
+  animation: huss-eq-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes huss-eq-pulse {
+  from {
+    transform: scaleY(0.28);
+  }
+  to {
+    transform: scaleY(1);
   }
 }
 

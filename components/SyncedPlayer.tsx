@@ -16,6 +16,12 @@ import {
 } from "@/lib/supabase";
 import { safePlay } from "@/lib/media";
 import {
+  extractYouTubeId,
+  loadYouTubeIframeAPI,
+  validateRemoteMediaUrl,
+  type YTPlayerInstance,
+} from "@/lib/mediaUrl";
+import {
   AlertCircle,
   Film,
   Link2,
@@ -57,141 +63,7 @@ interface SyncedPlayerProps {
   onMediaTypeChange?: (isYouTube: boolean) => void;
 }
 
-interface YTPlayerInstance {
-  playVideo: () => void;
-  pauseVideo: () => void;
-  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
-  getCurrentTime: () => number;
-  getPlayerState: () => number;
-  loadVideoById: (videoId: string) => void;
-  setVolume: (volume: number) => void;
-  mute: () => void;
-  unMute: () => void;
-  destroy: () => void;
-}
-
-interface YTGlobal {
-  Player: new (
-    element: HTMLElement | string,
-    options: {
-      videoId: string;
-      width?: string | number;
-      height?: string | number;
-      playerVars?: Record<string, string | number>;
-      events?: {
-        onReady?: (event: { target: YTPlayerInstance }) => void;
-        onStateChange?: (event: {
-          data: number;
-          target: YTPlayerInstance;
-        }) => void;
-        onError?: (event: { data: number }) => void;
-      };
-    }
-  ) => YTPlayerInstance;
-  PlayerState: {
-    ENDED: number;
-    PLAYING: number;
-    PAUSED: number;
-    BUFFERING: number;
-    CUED: number;
-  };
-}
-
-declare global {
-  interface Window {
-    YT?: YTGlobal;
-    onYouTubeIframeAPIReady?: () => void;
-  }
-}
-
 const DRIFT_THRESHOLD_SECONDS = 1.5;
-
-function validateRemoteMediaUrl(rawUrl: string): string | null {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return null;
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
-function extractYouTubeId(rawUrl: string): string | null {
-  try {
-    const url = new URL(rawUrl);
-    const host = url.hostname.replace(/^www\./, "").toLowerCase();
-
-    if (host === "youtu.be") {
-      const id = url.pathname.split("/").filter(Boolean)[0];
-      return id || null;
-    }
-
-    if (
-      host === "youtube.com" ||
-      host === "m.youtube.com" ||
-      host === "music.youtube.com"
-    ) {
-      if (url.pathname === "/watch") {
-        return url.searchParams.get("v");
-      }
-      const parts = url.pathname.split("/").filter(Boolean);
-      if (
-        parts[0] === "shorts" ||
-        parts[0] === "embed" ||
-        parts[0] === "live"
-      ) {
-        return parts[1] || null;
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-let ytApiPromise: Promise<YTGlobal> | null = null;
-
-function loadYouTubeIframeAPI(): Promise<YTGlobal> {
-  if (typeof window === "undefined") {
-    return Promise.reject(new Error("Window unavailable"));
-  }
-  if (window.YT?.Player) {
-    return Promise.resolve(window.YT);
-  }
-  if (ytApiPromise) {
-    return ytApiPromise;
-  }
-
-  ytApiPromise = new Promise<YTGlobal>((resolve, reject) => {
-    const prevReady = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => {
-      prevReady?.();
-      if (window.YT) {
-        resolve(window.YT);
-      } else {
-        reject(new Error("YouTube API loaded without window.YT"));
-      }
-    };
-
-    const existing = document.querySelector(
-      'script[src="https://www.youtube.com/iframe_api"]'
-    );
-    if (!existing) {
-      const script = document.createElement("script");
-      script.src = "https://www.youtube.com/iframe_api";
-      script.async = true;
-      script.onerror = () => {
-        ytApiPromise = null;
-        reject(new Error("Failed to load YouTube IFrame API"));
-      };
-      document.head.appendChild(script);
-    }
-  });
-
-  return ytApiPromise;
-}
 
 const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
   function SyncedPlayer(

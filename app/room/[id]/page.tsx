@@ -48,6 +48,7 @@ import {
   FileVideo,
   Film,
   FlipHorizontal2,
+  Headphones,
   Lock,
   Maximize2,
   MessageSquare,
@@ -84,6 +85,7 @@ import LocalFilePlayer, {
   type LocalFileBroadcastState,
   type LocalFilePlayerHandle,
 } from "@/components/LocalFilePlayer";
+import ListenTogetherPlayer from "@/components/ListenTogetherPlayer";
 import ProfileModal from "@/components/ProfileModal";
 import HoldToConfirmButton from "@/components/HoldToConfirmButton";
 import ScreenShareQualityPopover from "@/components/ScreenShareQualityPopover";
@@ -119,7 +121,7 @@ import {
   type ScreenZoomMode,
 } from "@/lib/screenShareConfig";
 
-type StageMode = "link" | "screen" | "file";
+type StageMode = "link" | "screen" | "file" | "listen";
 type MobileTab = "chat" | "participants";
 
 function formatDuration(totalSeconds: number): string {
@@ -1795,7 +1797,12 @@ function TheaterContent({
     channel
       .on("broadcast", { event: "stage-mode" }, ({ payload }) => {
         const mode = (payload as { mode?: StageMode })?.mode;
-        if (mode === "link" || mode === "screen" || mode === "file") {
+        if (
+          mode === "link" ||
+          mode === "screen" ||
+          mode === "file" ||
+          mode === "listen"
+        ) {
           setStageMode(mode);
         }
       })
@@ -2687,6 +2694,18 @@ function TheaterContent({
               <FileVideo className="h-3.5 w-3.5" />
               <span>Local File</span>
             </button>
+            <button
+              type="button"
+              onClick={() => handleSelectStageMode("listen")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
+                stageMode === "listen"
+                  ? "bg-white font-semibold text-zinc-950 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Headphones className="h-3.5 w-3.5" />
+              <span>Listen Together</span>
+            </button>
           </div>
         ) : (
           <div className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#141417] px-3 py-1.5 text-xs font-medium text-zinc-200">
@@ -2694,6 +2713,8 @@ function TheaterContent({
               <Film className="h-3.5 w-3.5 text-amber-400" />
             ) : stageMode === "screen" ? (
               <Monitor className="h-3.5 w-3.5 text-amber-400" />
+            ) : stageMode === "listen" ? (
+              <Headphones className="h-3.5 w-3.5 text-rose-400" />
             ) : (
               <FileVideo className="h-3.5 w-3.5 text-amber-400" />
             )}
@@ -2702,6 +2723,8 @@ function TheaterContent({
                 ? "Link Sync"
                 : stageMode === "screen"
                 ? "Screen Share"
+                : stageMode === "listen"
+                ? "Listen Together"
                 : "Local File"}
             </span>
             {stageMode === "screen" && hasActiveScreenShare && (
@@ -2924,6 +2947,18 @@ function TheaterContent({
               >
                 <FileVideo className="h-3.5 w-3.5" />
               </button>
+              <button
+                type="button"
+                onClick={() => handleSelectStageMode("listen")}
+                aria-label="Listen Together"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  stageMode === "listen"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400"
+                }`}
+              >
+                <Headphones className="h-3.5 w-3.5" />
+              </button>
             </div>
           ) : (
             <div className="inline-flex items-center gap-1 justify-self-center rounded-xl border border-white/[0.08] bg-[#141417] px-2.5 py-1 text-[11px] font-medium text-zinc-200">
@@ -2931,6 +2966,8 @@ function TheaterContent({
                 <Film className="h-3 w-3 text-amber-400" />
               ) : stageMode === "screen" ? (
                 <Monitor className="h-3 w-3 text-amber-400" />
+              ) : stageMode === "listen" ? (
+                <Headphones className="h-3 w-3 text-rose-400" />
               ) : (
                 <FileVideo className="h-3 w-3 text-amber-400" />
               )}
@@ -2939,6 +2976,8 @@ function TheaterContent({
                   ? "Link Sync"
                   : stageMode === "screen"
                   ? "Screen Share"
+                  : stageMode === "listen"
+                  ? "Listen"
                   : "Local File"}
               </span>
             </div>
@@ -3170,6 +3209,23 @@ function TheaterContent({
               />
             </div>
 
+            {stageMode === "listen" && (
+              <div className="relative z-10 h-[420px] w-full lg:h-full">
+                <ListenTogetherPlayer
+                  roomId={roomId}
+                  username={username}
+                  room={livekitRoom}
+                  isHost={isHost}
+                  hostIdentity={hostIdentity}
+                  isActiveMode={stageMode === "listen"}
+                  onCopyCode={() => void handleCopyRoomCode()}
+                  onCopyLink={() => void handleCopyInvite()}
+                  copiedCode={copiedCode}
+                  copiedLink={copied}
+                />
+              </div>
+            )}
+
             {/* Darker Liquid Glass Fullscreen Message Notification Bubble */}
             {isFullscreen && !isFullscreenChatOpen && (
               <FullscreenMessageToast
@@ -3247,8 +3303,9 @@ function TheaterContent({
               </div>
             )}
 
-            {/* YouTube Mode: rely on YouTube's native fullscreen control so nothing overlaps the URL bar */}
-            {stageMode === "link" && isLinkYouTube ? null : (
+            {/* YouTube Mode & Listen Together: rely on native/built-in controls */}
+            {(stageMode === "link" && isLinkYouTube) ||
+            stageMode === "listen" ? null : (
               /* Auto-hiding Glassmorphic Cinema Control Bar (Desktop, and all screens in Fullscreen) */
               <div
                 data-fullscreen-ui="true"
@@ -3496,7 +3553,8 @@ function TheaterContent({
           </div>
 
           {/* Mobile Docked Video Controls (directly below video, above MediaControlBar) */}
-          {!(stageMode === "link" && isLinkYouTube) && (
+          {!(stageMode === "link" && isLinkYouTube) &&
+            stageMode !== "listen" && (
             <div className="flex w-full shrink-0 items-center gap-2 border-y border-white/[0.06] bg-[#141418] px-3 py-1.5 lg:hidden">
               {stageMode !== "screen" ? (
                 <>
