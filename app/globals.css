@@ -313,8 +313,24 @@ h3,
 
   .huss-empty-enter,
   .huss-fade-in,
-  .huss-eq-bar {
+  .huss-eq-bar,
+  .huss-halo-breathe {
     animation: none;
+  }
+}
+
+.huss-halo-breathe {
+  animation: huss-halo-pulse 3.6s ease-in-out infinite alternate;
+}
+
+@keyframes huss-halo-pulse {
+  from {
+    opacity: 0.32;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 0.58;
+    transform: scale(1.03);
   }
 }
 

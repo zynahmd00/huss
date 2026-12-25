@@ -3210,7 +3210,7 @@ function TheaterContent({
             </div>
 
             {stageMode === "listen" && (
-              <div className="relative z-10 h-[420px] w-full lg:h-full">
+              <div className="relative z-10 h-[min(calc(100dvh-168px),640px)] min-h-[380px] w-full lg:h-full lg:max-h-none lg:min-h-0">
                 <ListenTogetherPlayer
                   roomId={roomId}
                   username={username}
