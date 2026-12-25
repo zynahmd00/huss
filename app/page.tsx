@@ -330,7 +330,7 @@ export default function LobbyPage() {
             </button>
 
             {showPinInput && (
-              <div className="mt-2 flex items-center gap-2">
+              <div className="huss-empty-enter mt-2 flex items-center gap-2">
                 <input
                   type="tel"
                   inputMode="numeric"
@@ -342,10 +342,31 @@ export default function LobbyPage() {
                     if (error) setError(null);
                   }}
                   placeholder="e.g. 2580"
-                  className="w-36 rounded-xl border border-white/[0.08] bg-[#1A1B21] px-3.5 py-2 font-mono text-sm tracking-[0.3em] text-white placeholder:font-sans placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
+                  className={`w-36 rounded-xl border bg-[#1A1B21] px-3.5 py-2 font-mono text-sm tracking-[0.3em] text-white placeholder:font-sans placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:ring-2 ${
+                    roomPin.length === 0
+                      ? "border-white/[0.08] focus:border-amber-500/60 focus:ring-amber-500/20"
+                      : /^\d{4}$/.test(roomPin)
+                      ? "border-emerald-500/50 focus:border-emerald-500/70 focus:ring-emerald-500/20"
+                      : "border-rose-500/50 focus:border-rose-500/70 focus:ring-rose-500/20"
+                  }`}
                 />
-                <span className="text-[11px] text-zinc-500">
-                  Guests will need this PIN to join
+                <span className="flex items-center gap-1.5 text-[11px] text-zinc-500">
+                  {roomPin.length > 0 && (
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                        /^\d{4}$/.test(roomPin)
+                          ? "bg-emerald-400"
+                          : "bg-rose-400"
+                      }`}
+                    />
+                  )}
+                  <span>
+                    {roomPin.length === 0
+                      ? "Guests will need this PIN to join"
+                      : /^\d{4}$/.test(roomPin)
+                      ? "Valid 4-digit PIN"
+                      : `${roomPin.length}/4 digits`}
+                  </span>
                 </span>
               </div>
             )}
@@ -424,7 +445,13 @@ export default function LobbyPage() {
                       if (error) setError(null);
                     }}
                     placeholder="••••"
-                    className="ml-auto w-24 rounded-lg border border-white/15 bg-[#121317] px-2.5 py-1 text-center font-mono text-sm tracking-[0.3em] text-white placeholder-zinc-500 outline-none focus:border-amber-500/60"
+                    className={`ml-auto w-24 rounded-lg border bg-[#121317] px-2.5 py-1 text-center font-mono text-sm tracking-[0.3em] text-white placeholder-zinc-500 outline-none transition ${
+                      joinPin.length === 0
+                        ? "border-white/15 focus:border-amber-500/60"
+                        : /^\d{4}$/.test(joinPin)
+                        ? "border-emerald-500/60 focus:border-emerald-500/80"
+                        : "border-rose-500/60 focus:border-rose-500/80"
+                    }`}
                   />
                 </div>
               )}

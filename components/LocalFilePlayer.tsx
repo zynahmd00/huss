@@ -27,6 +27,7 @@ import {
 } from "@/lib/supabase";
 import { safePlay } from "@/lib/media";
 import type { CinemaPlayerHandle } from "@/components/SyncedPlayer";
+import HoldToConfirmButton from "@/components/HoldToConfirmButton";
 import type {
   AudioTrackInfo,
   SubtitleCue,
@@ -2317,15 +2318,16 @@ const LocalFilePlayer = forwardRef<LocalFilePlayerHandle, LocalFilePlayerProps>(
                     <RefreshCw className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
                     <span className="hidden lg:inline">Sync</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleClearFile}
-                    title="Remove file"
-                    aria-label="Remove file"
-                    className="rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
+                  <HoldToConfirmButton
+                    onConfirm={handleClearFile}
+                    holdDuration={1200}
+                    title="Hold to remove file"
+                    ariaLabel="Hold to remove file"
+                    fillClassName="bg-rose-500/40"
+                    className="rounded-xl border border-white/10 bg-[#1A1B21] p-1.5 text-zinc-400 transition hover:border-rose-500/35 hover:bg-zinc-800 hover:text-rose-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  </HoldToConfirmButton>
                 </>
               )}
 

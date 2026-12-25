@@ -678,17 +678,27 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
       {!isFullscreen && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#121317] px-3 py-2 sm:px-4">
         {isHost ? (
-          <form onSubmit={handleLoadUrl} className="flex min-w-0 flex-1 gap-2">
-            <div className="relative flex min-w-0 flex-1 items-center">
-              <Link2 className="pointer-events-none absolute left-3 h-4 w-4 text-zinc-500" />
-              <input
-                type="url"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Paste YouTube URL or direct .mp4 / .webm / .m3u8 URL..."
-                className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-1 focus:ring-amber-500/30"
-              />
-            </div>
+          <form onSubmit={handleLoadUrl} className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className="flex min-w-0 flex-1 gap-2">
+              <div className="relative flex min-w-0 flex-1 items-center">
+                <Link2 className="pointer-events-none absolute left-3 h-4 w-4 text-zinc-500" />
+                <input
+                  type="url"
+                  value={urlInput}
+                  onChange={(e) => {
+                    setUrlInput(e.target.value);
+                    if (playerError) setPlayerError(null);
+                  }}
+                  placeholder="Paste YouTube URL or direct .mp4 / .webm / .m3u8 URL..."
+                  className={`w-full rounded-xl border bg-[#1A1B21] py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:ring-1 ${
+                    urlInput.trim().length === 0
+                      ? "border-white/[0.08] focus:border-amber-500/60 focus:ring-amber-500/30"
+                      : validateRemoteMediaUrl(urlInput.trim())
+                      ? "border-emerald-500/40 focus:border-emerald-500/70 focus:ring-emerald-500/20"
+                      : "border-rose-500/50 focus:border-rose-500/70 focus:ring-rose-500/20"
+                  }`}
+                />
+              </div>
             <button
               type="submit"
               className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-[#09090B] transition hover:bg-amber-400 active:scale-[0.99]"
@@ -696,6 +706,32 @@ const SyncedPlayer = forwardRef<CinemaPlayerHandle, SyncedPlayerProps>(
               <Play className="h-3.5 w-3.5 fill-current" />
               Load
             </button>
+            </div>
+            {urlInput.trim().length > 0 && (() => {
+              const trimmed = urlInput.trim();
+              const safe = validateRemoteMediaUrl(trimmed);
+              if (!safe) {
+                return (
+                  <p className="huss-fade-in px-1 text-[10px] text-rose-300">
+                    Use an http:// or https:// URL (javascript:, data:, and blob: links are blocked).
+                  </p>
+                );
+              }
+              const isYt = Boolean(extractYouTubeId(safe));
+              const isDirect = /\.(mp4|webm|m3u8|mov|ogg)(\?|$)/i.test(safe);
+              return (
+                <p className="huss-fade-in flex items-center gap-1.5 px-1 text-[10px] text-emerald-300/90">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  <span>
+                    {isYt
+                      ? "Valid YouTube link"
+                      : isDirect
+                      ? "Valid direct video stream URL"
+                      : "Valid http(s) URL"}
+                  </span>
+                </p>
+              );
+            })()}
           </form>
         ) : (
           <div className="flex min-w-0 flex-1 items-center gap-2 text-xs font-medium text-zinc-300">

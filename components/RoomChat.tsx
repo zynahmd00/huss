@@ -8,6 +8,7 @@ import {
   type ReplyQuote,
   type UseRoomChatResult,
 } from "@/hooks/useRoomChat";
+import { useElasticOverscroll } from "@/hooks/useElasticOverscroll";
 import { UserAvatar } from "@/lib/avatars";
 import {
   AlertCircle,
@@ -476,7 +477,8 @@ const RoomChat = memo(function RoomChat({
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const chatListRef = useRef<HTMLDivElement | null>(null);
+  const { scrollRef: chatListRef, contentRef: chatContentRef } =
+    useElasticOverscroll<HTMLDivElement, HTMLDivElement>();
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const replyingToRef = useRef<ReplyQuote | null>(replyingTo);
 
@@ -639,10 +641,18 @@ const RoomChat = memo(function RoomChat({
       {/* Messages List */}
       <div
         ref={chatListRef}
-        className="flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden px-3 py-2.5 sm:space-y-2"
+        className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-2.5"
       >
+        <div
+          ref={chatContentRef}
+          className={
+            messages.length === 0
+              ? "flex h-full flex-col items-center justify-center"
+              : "huss-empty-enter space-y-1.5 sm:space-y-2"
+          }
+        >
         {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center text-center text-xs text-zinc-500">
+          <div className="huss-empty-enter flex h-full flex-col items-center justify-center text-center text-xs text-zinc-500">
             <p>No messages yet.</p>
             <p className="mt-0.5 text-[11px] text-zinc-600">
               Say hello to the watch party.
@@ -871,6 +881,7 @@ const RoomChat = memo(function RoomChat({
           })
         )}
         <div ref={bottomRef} />
+        </div>
       </div>
 
       {/* Isolated Uncontrolled Chat Composer */}

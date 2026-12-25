@@ -85,7 +85,9 @@ import LocalFilePlayer, {
   type LocalFilePlayerHandle,
 } from "@/components/LocalFilePlayer";
 import ProfileModal from "@/components/ProfileModal";
+import HoldToConfirmButton from "@/components/HoldToConfirmButton";
 import ScreenShareQualityPopover from "@/components/ScreenShareQualityPopover";
+import { useElasticOverscroll } from "@/hooks/useElasticOverscroll";
 import { useRoomChat, type IncomingChatToast } from "@/hooks/useRoomChat";
 import {
   UserAvatar,
@@ -385,6 +387,8 @@ function ParticipantAvatarTile({
         participant.identity === localParticipant.identity)
   );
   const [mirrorOverride, setMirrorOverride] = useState<boolean | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
+  const [skeletonMounted, setSkeletonMounted] = useState(false);
   const isMirrored = mirrorOverride !== null ? mirrorOverride : true;
   const mirrorSign = isMirrored ? -1 : 1;
   const meta = parseParticipantMetadata(participant.metadata);
@@ -579,6 +583,59 @@ function ParticipantAvatarTile({
     };
   }, [hasLiveVideo, cameraTrack, mirrorSign]);
 
+  useEffect(() => {
+    const tileEl = tileRef.current;
+    if (!hasLiveVideo || !tileEl) {
+      const id = window.setTimeout(() => {
+        setVideoReady(false);
+        setSkeletonMounted(false);
+      }, 0);
+      return () => window.clearTimeout(id);
+    }
+
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    const initTimer = window.setTimeout(() => {
+      setSkeletonMounted(true);
+    }, 0);
+
+    const markReady = () => {
+      setVideoReady(true);
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        setSkeletonMounted(false);
+      }, 240);
+    };
+
+    const checkVideo = () => {
+      const v = tileEl.querySelector("video");
+      if (!v) return false;
+      if (v.readyState >= 2) {
+        markReady();
+        return true;
+      }
+      v.addEventListener("loadeddata", markReady, { once: true });
+      v.addEventListener("playing", markReady, { once: true });
+      return true;
+    };
+
+    checkVideo();
+    const obs = new MutationObserver(() => {
+      checkVideo();
+    });
+    obs.observe(tileEl, { childList: true, subtree: true });
+
+    return () => {
+      window.clearTimeout(initTimer);
+      if (hideTimer) clearTimeout(hideTimer);
+      obs.disconnect();
+      const v = tileEl.querySelector("video");
+      if (v) {
+        v.removeEventListener("loadeddata", markReady);
+        v.removeEventListener("playing", markReady);
+      }
+    };
+  }, [hasLiveVideo, cameraTrack]);
+
   return (
     <div
       ref={tileRef}
@@ -587,10 +644,20 @@ function ParticipantAvatarTile({
       }`}
     >
       {hasLiveVideo ? (
-        <VideoTrack
-          trackRef={cameraTrack}
-          className="h-full w-full object-cover"
-        />
+        <>
+          <VideoTrack
+            trackRef={cameraTrack}
+            className="h-full w-full object-cover"
+          />
+          {skeletonMounted && (
+            <div
+              aria-hidden="true"
+              className={`huss-skeleton pointer-events-none absolute inset-0 z-[5] transition-opacity duration-200 ease-out ${
+                videoReady ? "opacity-0" : "opacity-100"
+              }`}
+            />
+          )}
+        </>
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-gradient-to-b from-zinc-800/35 via-zinc-900/80 to-zinc-950/90 pb-5">
           <UserAvatar
@@ -705,25 +772,45 @@ function WebcamGrid({
     [{ source: Track.Source.Camera, withPlaceholder: false }],
     { onlySubscribed: false }
   );
+  const { scrollRef, contentRef } = useElasticOverscroll<
+    HTMLDivElement,
+    HTMLDivElement
+  >();
 
   return (
-    <div className="grid max-h-full w-full grid-cols-2 content-start gap-2.5 overflow-y-auto p-3">
-      {participants.map((p) => {
-        const camTrack = cameraTracks.find(
-          (t) => t.participant.identity === p.identity
-        );
-        return (
-          <ParticipantAvatarTile
-            key={p.identity}
-            participant={p}
-            cameraTrack={camTrack}
-            onEditOwnProfile={p.isLocal ? onEditOwnProfile : undefined}
-            isLocallyMuted={Boolean(locallyMutedIds[p.identity])}
-            onToggleLocalMute={onToggleLocalMute}
-            hostIdentity={hostIdentity}
-          />
-        );
-      })}
+    <div ref={scrollRef} className="max-h-full w-full overflow-y-auto p-3">
+      <div
+        ref={contentRef}
+        className="grid w-full grid-cols-2 content-start gap-2.5"
+      >
+        {participants.map((p) => {
+          const camTrack = cameraTracks.find(
+            (t) => t.participant.identity === p.identity
+          );
+          return (
+            <ParticipantAvatarTile
+              key={p.identity}
+              participant={p}
+              cameraTrack={camTrack}
+              onEditOwnProfile={p.isLocal ? onEditOwnProfile : undefined}
+              isLocallyMuted={Boolean(locallyMutedIds[p.identity])}
+              onToggleLocalMute={onToggleLocalMute}
+              hostIdentity={hostIdentity}
+            />
+          );
+        })}
+        {participants.length <= 1 && (
+          <div className="huss-empty-enter flex aspect-[4/4.2] w-full flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-zinc-900/40 px-3 text-center">
+            <Users className="mb-1.5 h-4 w-4 text-zinc-500" />
+            <span className="text-[11px] font-medium text-zinc-400">
+              Waiting for friends
+            </span>
+            <span className="mt-0.5 text-[10px] text-zinc-600">
+              Share the invite link
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -3759,20 +3846,51 @@ function TheaterContent({
                 className="space-y-3"
               >
                 <input
-                  type="tel"
-                  inputMode="numeric"
+                  type="text"
+                  inputMode="text"
+                  autoComplete="off"
                   autoFocus
-                  maxLength={4}
+                  maxLength={8}
                   value={pinModalInput}
                   onChange={(e) => {
                     setPinModalInput(
-                      e.target.value.replace(/\D/g, "").slice(0, 4)
+                      e.target.value.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)
                     );
                     if (pinModalError) setPinModalError(null);
                   }}
-                  placeholder="Enter new 4-digit PIN"
-                  className="w-full rounded-xl border border-white/[0.08] bg-[#1A1B21] px-4 py-3 text-center font-mono text-base tracking-[0.4em] text-white placeholder:font-sans placeholder:text-xs placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20"
+                  placeholder="Enter 4-8 char PIN (digits or letters)"
+                  className={`w-full rounded-xl border bg-[#1A1B21] px-4 py-3 text-center font-mono text-base tracking-[0.28em] text-white placeholder:font-sans placeholder:text-xs placeholder:tracking-normal placeholder-zinc-500 outline-none transition focus:ring-2 ${
+                    pinModalInput.length === 0
+                      ? "border-white/[0.08] focus:border-amber-500/60 focus:ring-amber-500/20"
+                      : /^[A-Za-z0-9]{4,8}$/.test(pinModalInput)
+                      ? "border-emerald-500/50 focus:border-emerald-500/70 focus:ring-emerald-500/20"
+                      : "border-rose-500/50 focus:border-rose-500/70 focus:ring-rose-500/20"
+                  }`}
                 />
+
+                <div className="flex items-center justify-between px-1 text-[10px]">
+                  <span className="flex items-center gap-1.5 text-zinc-400">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                        pinModalInput.length === 0
+                          ? "bg-zinc-600"
+                          : /^[A-Za-z0-9]{4,8}$/.test(pinModalInput)
+                          ? "bg-emerald-400"
+                          : "bg-rose-400"
+                      }`}
+                    />
+                    <span>
+                      {pinModalInput.length === 0
+                        ? "4–8 chars · alphanumeric only"
+                        : /^[A-Za-z0-9]{4,8}$/.test(pinModalInput)
+                        ? "Valid room PIN"
+                        : `${pinModalInput.length}/4 min characters`}
+                    </span>
+                  </span>
+                  <span className="font-mono text-zinc-500">
+                    {pinModalInput.length}/8
+                  </span>
+                </div>
 
                 {pinModalError && (
                   <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
@@ -3783,7 +3901,10 @@ function TheaterContent({
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="submit"
-                    disabled={pinModalSaving || pinModalInput.length !== 4}
+                    disabled={
+                      pinModalSaving ||
+                      !/^[A-Za-z0-9]{4,8}$/.test(pinModalInput)
+                    }
                     className="flex-1 rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-semibold text-[#09090B] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {pinModalSaving
@@ -3793,14 +3914,18 @@ function TheaterContent({
                       : "Lock Room"}
                   </button>
                   {isLocked && (
-                    <button
-                      type="button"
+                    <HoldToConfirmButton
                       disabled={pinModalSaving}
-                      onClick={() => void handleSaveRoomPin(null)}
-                      className="rounded-xl border border-white/10 bg-[#1A1B21] px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+                      holdDuration={1200}
+                      holdingLabel="Hold..."
+                      title="Hold 1.2s to remove room PIN"
+                      ariaLabel="Hold to remove room PIN"
+                      fillClassName="bg-rose-500/40"
+                      onConfirm={() => void handleSaveRoomPin(null)}
+                      className="rounded-xl border border-white/10 bg-[#1A1B21] px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:border-rose-500/40 hover:bg-zinc-800 hover:text-rose-200 disabled:opacity-50"
                     >
                       Remove PIN
-                    </button>
+                    </HoldToConfirmButton>
                   )}
                 </div>
               </form>
@@ -4256,12 +4381,41 @@ function RoomPageInner() {
 
   if (isConnecting && !token && !liveKitError) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#09090B] text-zinc-300">
-        <div className="h-7 w-7 animate-spin rounded-full border-2 border-zinc-800 border-t-amber-500" />
-        <p className="mt-3 text-xs text-zinc-400">
-          Joining room <span className="font-mono text-zinc-200">{roomId}</span>
-          ...
-        </p>
+      <div
+        aria-busy="true"
+        aria-label={`Joining room ${roomId}`}
+        className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0B0A09] text-zinc-300"
+      >
+        {/* Top bar skeleton */}
+        <div className="hidden shrink-0 items-center justify-between gap-4 px-4 pt-3 lg:flex">
+          <div className="huss-skeleton h-10 w-56 rounded-xl" />
+          <div className="huss-skeleton h-10 w-72 rounded-xl" />
+          <div className="huss-skeleton h-10 w-48 rounded-xl" />
+        </div>
+
+        {/* Main theater skeleton (same bounds as real room) */}
+        <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:gap-4 lg:p-4">
+          <div className="flex shrink-0 flex-col lg:min-h-0 lg:flex-1 lg:w-3/4">
+            <div className="huss-skeleton flex aspect-video w-full flex-col items-center justify-center rounded-none lg:h-full lg:aspect-auto lg:rounded-2xl">
+              <div className="flex items-center gap-2.5 rounded-full border border-white/10 bg-black/50 px-4 py-2 text-xs text-zinc-300 backdrop-blur-md">
+                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-zinc-700 border-t-[var(--huss-accent)]" />
+                <span>
+                  Joining room{" "}
+                  <span className="font-mono text-white">{roomId}</span>...
+                </span>
+              </div>
+            </div>
+            <div className="huss-skeleton mt-3 hidden h-12 w-full rounded-2xl lg:block" />
+          </div>
+
+          <aside className="flex min-h-0 flex-1 flex-col gap-3 p-3 lg:w-1/4 lg:p-0">
+            <div className="hidden shrink-0 grid-cols-2 gap-2.5 rounded-2xl border border-white/[0.06] bg-[#121317] p-3 lg:grid">
+              <div className="huss-skeleton aspect-[4/4.2] w-full rounded-2xl" />
+              <div className="huss-skeleton aspect-[4/4.2] w-full rounded-2xl" />
+            </div>
+            <div className="huss-skeleton min-h-[160px] flex-1 rounded-2xl" />
+          </aside>
+        </div>
       </div>
     );
   }

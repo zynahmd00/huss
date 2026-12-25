@@ -250,6 +250,73 @@ h3,
   padding: 0 !important;
 }
 
+/* Microinteractions: GPU-composited skeleton shimmer, empty-state rise, cross-fade */
+.huss-skeleton {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(255, 255, 255, 0.045);
+}
+
+.huss-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.06) 50%,
+    transparent 100%
+  );
+  animation: huss-shimmer 1.35s ease-in-out infinite;
+}
+
+@keyframes huss-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.huss-empty-enter {
+  animation: huss-empty-rise 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes huss-empty-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.huss-fade-in {
+  animation: huss-crossfade-in 220ms ease-out both;
+}
+
+@keyframes huss-crossfade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .huss-skeleton::after {
+    animation: none;
+    display: none;
+  }
+
+  .huss-empty-enter,
+  .huss-fade-in {
+    animation: none;
+  }
+}
+
 /* Opening Splash Screen */
 html[data-skip-splash="1"] #huss-splash {
   display: none !important;
