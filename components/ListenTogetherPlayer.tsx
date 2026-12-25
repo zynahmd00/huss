@@ -81,7 +81,19 @@ import { useElasticOverscroll } from "@/hooks/useElasticOverscroll";
 
 export const MUSIC_AUDIO_TRACK_NAME = "huss-music-audio";
 const MUSIC_AUDIO_STREAM_NAME = "huss-music-stream";
-const DRIFT_THRESHOLD_SEC = 0.9;
+const DRIFT_THRESHOLD_SEC = 1.1;
+
+function deduplicateQueue(items: MusicQueueItem[]): MusicQueueItem[] {
+  const seen = new Set<string>();
+  const out: MusicQueueItem[] = [];
+  for (const item of items) {
+    const k = getTrackStableKey(item);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+}
 
 const LIKED_STORAGE_KEY = "huss_music_liked";
 const RECENT_STORAGE_KEY = "huss_music_recent";
@@ -347,6 +359,7 @@ export default function ListenTogetherPlayer({
   const [urlInput, setUrlInput] = useState("");
   const [pasteHint, setPasteHint] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
   const [isLoadingMeta, setIsLoadingMeta] = useState(false);
   const [isReceivingLocalAudio, setIsReceivingLocalAudio] = useState(false);
   const [isPublishingLocalAudio, setIsPublishingLocalAudio] = useState(false);
@@ -356,13 +369,16 @@ export default function ListenTogetherPlayer({
   const activeYoutubeId =
     currentTrack?.kind === "youtube" ? currentTrack.youtubeId ?? null : null;
 
-  const upcomingQueue = useMemo(
-    () =>
-      currentTrack
-        ? queue.filter((item) => item.id !== currentTrack.id)
-        : queue,
-    [queue, currentTrack]
-  );
+  const upcomingQueue = useMemo(() => {
+    const curKey = currentTrack ? getTrackStableKey(currentTrack) : null;
+    return deduplicateQueue(
+      queue.filter(
+        (item) =>
+          !currentTrack ||
+          (item.id !== currentTrack.id && getTrackStableKey(item) !== curKey)
+      )
+    );
+  }, [queue, currentTrack]);
   const upcomingCount = upcomingQueue.length;
 
   const currentTrackKey = currentTrack ? getTrackStableKey(currentTrack) : "";
@@ -458,7 +474,14 @@ export default function ListenTogetherPlayer({
   const remoteTrackObjRef = useRef<RemoteAudioTrack | null>(null);
   const publishedMusicPubRef = useRef<LocalTrackPublication | null>(null);
   const localAudioTrackRef = useRef<MediaStreamTrack | null>(null);
-  const localObjectUrlRef = useRef<string | null>(null);
+  const localFilesMapRef = useRef<
+    Map<string, { file: File; objectUrl: string }>
+  >(new Map());
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const mediaElemSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const mediaElemDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const lastAppliedRemoteAtRef = useRef<number>(0);
+  const wantPlayRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
@@ -606,7 +629,7 @@ export default function ListenTogetherPlayer({
     }
   }, [mobileView]);
 
-  // Cleanly stop & unpublish ONLY "huss-music-audio" (never touches Microphone or ScreenShareAudio)
+  // Cleanly stop & unpublish ONLY "huss-music-audio" (never revokes cached ObjectURLs while in Queue/Recent)
   const stopLocalAudioBroadcast = useCallback(async () => {
     const localParticipant = room?.localParticipant;
     if (publishedMusicPubRef.current) {
@@ -634,20 +657,179 @@ export default function ListenTogetherPlayer({
       }
     }
     if (localAudioTrackRef.current) {
-      try {
-        localAudioTrackRef.current.stop();
-      } catch {
-        // Ignore
+      // Do not stop a MediaStreamDestination track reused by AudioContext fallback
+      const isCtxTrack =
+        mediaElemDestRef.current?.stream
+          .getAudioTracks()
+          .includes(localAudioTrackRef.current) ?? false;
+      if (!isCtxTrack) {
+        try {
+          localAudioTrackRef.current.stop();
+        } catch {
+          // Ignore
+        }
       }
       localAudioTrackRef.current = null;
     }
-    if (localObjectUrlRef.current) {
-      URL.revokeObjectURL(localObjectUrlRef.current);
-      localObjectUrlRef.current = null;
-    }
-    setLocalAudioUrl(null);
     setIsPublishingLocalAudio(false);
   }, [room]);
+
+  // Revoke all session-cached local ObjectURLs & close AudioContext only on unmount
+  useEffect(() => {
+    const filesMap = localFilesMapRef.current;
+    return () => {
+      for (const entry of filesMap.values()) {
+        try {
+          URL.revokeObjectURL(entry.objectUrl);
+        } catch {
+          // Ignore
+        }
+      }
+      filesMap.clear();
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+        mediaElemSourceRef.current = null;
+        mediaElemDestRef.current = null;
+      }
+    };
+  }, []);
+
+  const captureAndPublishLocalAudio = useCallback(
+    async (audioEl: CapturableAudioElement) => {
+      if (!room || room.state !== ConnectionState.Connected) return;
+
+      // Wait briefly for metadata/canplay if not yet loaded
+      if (audioEl.readyState < 1) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            audioEl.removeEventListener("loadedmetadata", done);
+            audioEl.removeEventListener("canplay", done);
+            audioEl.removeEventListener("error", done);
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(done, 4000);
+          audioEl.addEventListener("loadedmetadata", done, { once: true });
+          audioEl.addEventListener("canplay", done, { once: true });
+          audioEl.addEventListener("error", done, { once: true });
+        });
+      }
+
+      let rawTrack: MediaStreamTrack | null = null;
+
+      // 1) Try native captureStream() / mozCaptureStream()
+      const captureFn =
+        audioEl.captureStream?.bind(audioEl) ??
+        audioEl.mozCaptureStream?.bind(audioEl);
+      if (captureFn) {
+        try {
+          const stream = captureFn();
+          rawTrack = stream.getAudioTracks()[0] ?? null;
+          if (!rawTrack) {
+            rawTrack = await new Promise<MediaStreamTrack | null>((resolve) => {
+              const onAdd = (ev: MediaStreamTrackEvent) => {
+                if (ev.track.kind === "audio") {
+                  stream.removeEventListener("addtrack", onAdd);
+                  window.clearTimeout(timer);
+                  resolve(ev.track);
+                }
+              };
+              const timer = window.setTimeout(() => {
+                stream.removeEventListener("addtrack", onAdd);
+                resolve(stream.getAudioTracks()[0] ?? null);
+              }, 1200);
+              stream.addEventListener("addtrack", onAdd);
+            });
+          }
+        } catch {
+          rawTrack = null;
+        }
+      }
+
+      // 2) Fallback: AudioContext (createMediaElementSource once per element)
+      if (!rawTrack) {
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as Window & { webkitAudioContext?: typeof AudioContext })
+              .webkitAudioContext;
+          if (AudioCtx) {
+            if (!audioCtxRef.current) {
+              audioCtxRef.current = new AudioCtx();
+            }
+            const ctx = audioCtxRef.current;
+            if (ctx.state === "suspended") {
+              await ctx.resume().catch(() => {});
+            }
+            if (!mediaElemSourceRef.current) {
+              mediaElemSourceRef.current =
+                ctx.createMediaElementSource(audioEl);
+            }
+            if (!mediaElemDestRef.current) {
+              mediaElemDestRef.current = ctx.createMediaStreamDestination();
+              mediaElemSourceRef.current.connect(ctx.destination);
+              mediaElemSourceRef.current.connect(mediaElemDestRef.current);
+            }
+            rawTrack = mediaElemDestRef.current.stream.getAudioTracks()[0] ?? null;
+          }
+        } catch {
+          rawTrack = null;
+        }
+      }
+
+      if (!rawTrack) {
+        setLocalNotice(
+          "Playing locally — room streaming unavailable on this browser"
+        );
+        return;
+      }
+
+      try {
+        await rawTrack.applyConstraints({
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          voiceIsolation: false,
+          channelCount: 2,
+          sampleRate: 48000,
+        } as MediaTrackConstraints);
+      } catch {
+        try {
+          await rawTrack.applyConstraints({
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          });
+        } catch {
+          // Proceed with browser defaults
+        }
+      }
+
+      try {
+        localAudioTrackRef.current = rawTrack;
+        const pub = await room.localParticipant.publishTrack(rawTrack, {
+          name: MUSIC_AUDIO_TRACK_NAME,
+          source: Track.Source.Unknown,
+          stream: MUSIC_AUDIO_STREAM_NAME,
+          audioPreset: {
+            ...AudioPresets.musicHighQualityStereo,
+            maxBitrate: audioBitrate,
+          },
+          forceStereo: true,
+          dtx: false,
+          red: redEnabled,
+        });
+        publishedMusicPubRef.current = pub;
+        setIsPublishingLocalAudio(true);
+      } catch {
+        setLocalNotice(
+          "Playing locally — room streaming unavailable on this browser"
+        );
+      }
+    },
+    [room, audioBitrate, redEnabled]
+  );
 
   useEffect(() => {
     if (!isActiveMode) {
@@ -839,8 +1021,12 @@ export default function ListenTogetherPlayer({
     []
   );
 
-  const applySeekInternal = useCallback((targetTime: number) => {
+  const applySeekInternal = useCallback((targetTime: number, force = false) => {
     const safeTime = Math.max(0, targetTime);
+    const curLocal = currentTimeRef.current;
+    if (!force && Math.abs(curLocal - safeTime) <= DRIFT_THRESHOLD_SEC) {
+      return;
+    }
     setCurrentTime(safeTime);
     currentTimeRef.current = safeTime;
     const track = currentTrackRef.current;
@@ -848,7 +1034,7 @@ export default function ListenTogetherPlayer({
     if (track.kind === "youtube" && ytPlayerRef.current) {
       try {
         const cur = ytPlayerRef.current.getCurrentTime() || 0;
-        if (Math.abs(cur - safeTime) > DRIFT_THRESHOLD_SEC) {
+        if (force || Math.abs(cur - safeTime) > DRIFT_THRESHOLD_SEC) {
           ytPlayerRef.current.seekTo(safeTime, true);
         }
       } catch {
@@ -856,7 +1042,7 @@ export default function ListenTogetherPlayer({
       }
     } else if (directAudioRef.current) {
       const cur = directAudioRef.current.currentTime || 0;
-      if (Math.abs(cur - safeTime) > DRIFT_THRESHOLD_SEC) {
+      if (force || Math.abs(cur - safeTime) > DRIFT_THRESHOLD_SEC) {
         try {
           directAudioRef.current.currentTime = safeTime;
         } catch {
@@ -899,14 +1085,82 @@ export default function ListenTogetherPlayer({
       broadcast = true,
       switchToNowPlaying = false
     ) => {
+      setLocalNotice(null);
+      setLocalError(null);
+      setAutoplayBlocked(false);
+
+      // Guard local tracks from localStorage that no longer have a live ObjectURL
+      if (item && item.kind === "local") {
+        const cached = localFilesMapRef.current.get(getTrackStableKey(item));
+        if (!cached) {
+          setCurrentTrack(item);
+          currentTrackRef.current = item;
+          setCurrentTime(0);
+          currentTimeRef.current = 0;
+          setDuration(0);
+          durationRef.current = 0;
+          setPlaying(false);
+          playingRef.current = false;
+          wantPlayRef.current = false;
+          setLocalAudioUrl(null);
+          setLocalNotice("Re-select this local file to play it again");
+          if (switchToNowPlaying) {
+            setMobileView("now-playing");
+            setDesktopStageView("now-playing");
+          }
+          return;
+        }
+        setLocalAudioUrl(cached.objectUrl);
+      }
+
+      // Single source of truth: silence/clear <audio> immediately when switching to YouTube
+      if (item?.kind === "youtube") {
+        const audioEl = directAudioRef.current;
+        if (audioEl) {
+          try {
+            audioEl.pause();
+            audioEl.removeAttribute("src");
+            audioEl.load();
+          } catch {
+            // Ignore
+          }
+        }
+        void stopLocalAudioBroadcast();
+      } else if (!item) {
+        const audioEl = directAudioRef.current;
+        if (audioEl) {
+          try {
+            audioEl.pause();
+            audioEl.removeAttribute("src");
+            audioEl.load();
+          } catch {
+            // Ignore
+          }
+        }
+        void stopLocalAudioBroadcast();
+      }
+
       setCurrentTrack(item);
       currentTrackRef.current = item;
       setCurrentTime(startAt);
       currentTimeRef.current = startAt;
       setDuration(0);
-      setPlaying(Boolean(item));
-      playingRef.current = Boolean(item);
-      setAutoplayBlocked(false);
+      durationRef.current = 0;
+
+      // Drive playing strictly from actual playback readiness (wantPlayRef remembers autoplay intent for YT)
+      wantPlayRef.current = Boolean(item);
+      if (!item) {
+        setPlaying(false);
+        playingRef.current = false;
+      } else if (item.kind === "youtube") {
+        // YT onStateChange(PLAYING) confirms real playback; start false until playing begins
+        setPlaying(false);
+        playingRef.current = false;
+      } else {
+        setPlaying(false);
+        playingRef.current = false;
+      }
+
       if (item) {
         recordRecentTrack(item);
         if (switchToNowPlaying) {
@@ -923,7 +1177,7 @@ export default function ListenTogetherPlayer({
         });
       }
     },
-    [recordRecentTrack, sendMusicState]
+    [recordRecentTrack, sendMusicState, stopLocalAudioBroadcast]
   );
 
   const handleTrackEnded = useCallback(() => {
@@ -943,18 +1197,29 @@ export default function ListenTogetherPlayer({
   }, [handleTrackEnded]);
 
   const handlePlayPause = useCallback(() => {
-    if (!canControl || !currentTrackRef.current) return;
+    const cur = currentTrackRef.current;
+    if (!canControl || !cur) return;
+    if (cur.kind === "local") {
+      const cached = localFilesMapRef.current.get(getTrackStableKey(cur));
+      if (!cached) {
+        setPlaying(false);
+        playingRef.current = false;
+        setLocalNotice("Re-select this local file to play it again");
+        return;
+      }
+    }
     const nextPlaying = !playingRef.current;
-    setPlaying(nextPlaying);
-    playingRef.current = nextPlaying;
+    wantPlayRef.current = nextPlaying;
     setAutoplayBlocked(false);
-    if (currentTrackRef.current.kind === "youtube" && ytPlayerRef.current) {
+    if (cur.kind === "youtube" && ytPlayerRef.current) {
       try {
         if (nextPlaying) ytPlayerRef.current.playVideo();
         else ytPlayerRef.current.pauseVideo();
       } catch {
         // Ignore
       }
+      setPlaying(nextPlaying);
+      playingRef.current = nextPlaying;
     } else if (directAudioRef.current) {
       if (nextPlaying) safePlay(directAudioRef.current);
       else directAudioRef.current.pause();
@@ -1052,6 +1317,15 @@ export default function ListenTogetherPlayer({
       .on("broadcast", { event: "music-state" }, ({ payload }) => {
         const data = payload as Partial<MusicStatePayload> | undefined;
         if (!data || data.senderIdentity === localIdentityRef.current) return;
+        if (
+          typeof data.sentAt === "number" &&
+          data.sentAt <= lastAppliedRemoteAtRef.current
+        ) {
+          return;
+        }
+        if (typeof data.sentAt === "number") {
+          lastAppliedRemoteAtRef.current = data.sentAt;
+        }
         if (typeof data.allowGuestsControl === "boolean") {
           setAllowGuestsControl(data.allowGuestsControl);
           allowGuestsRef.current = data.allowGuestsControl;
@@ -1067,21 +1341,61 @@ export default function ListenTogetherPlayer({
           setShuffle(data.shuffle);
           shuffleRef.current = data.shuffle;
         }
+        const trackChanged =
+          data.currentTrack !== undefined &&
+          (data.currentTrack
+            ? getTrackStableKey(data.currentTrack)
+            : null) !==
+            (currentTrackRef.current
+              ? getTrackStableKey(currentTrackRef.current)
+              : null);
         if (data.currentTrack !== undefined) {
+          if (data.currentTrack?.kind === "youtube") {
+            const audioEl = directAudioRef.current;
+            if (audioEl) {
+              try {
+                audioEl.pause();
+                audioEl.removeAttribute("src");
+                audioEl.load();
+              } catch {}
+            }
+          }
           setCurrentTrack(data.currentTrack);
           currentTrackRef.current = data.currentTrack;
+          if (trackChanged) {
+            setDuration(0);
+            durationRef.current = 0;
+            setCurrentTime(0);
+            currentTimeRef.current = 0;
+          }
           if (data.currentTrack) recordRecentTrack(data.currentTrack);
         }
+        // Never overwrite valid local YT/audio duration with stale broadcast duration
+        if (
+          typeof data.duration === "number" &&
+          data.duration > 0 &&
+          durationRef.current === 0 &&
+          data.currentTrack?.kind !== "youtube"
+        ) {
+          setDuration(data.duration);
+          durationRef.current = data.duration;
+        }
         if (typeof data.playing === "boolean") {
-          setPlaying(data.playing);
-          playingRef.current = data.playing;
+          wantPlayRef.current = data.playing;
+          if (data.currentTrack?.kind === "local" && !data.playing) {
+            setPlaying(false);
+            playingRef.current = false;
+          } else if (data.currentTrack?.kind !== "local") {
+            setPlaying(data.playing);
+            playingRef.current = data.playing;
+          }
         }
         if (typeof data.currentTime === "number") {
           const latency =
             data.playing && data.sentAt
               ? Math.max(0, (Date.now() - data.sentAt) / 1000)
               : 0;
-          applySeekInternal(data.currentTime + latency);
+          applySeekInternal(data.currentTime + latency, trackChanged);
         }
         window.setTimeout(() => {
           isRemoteActionRef.current = false;
@@ -1166,8 +1480,9 @@ export default function ListenTogetherPlayer({
         if (!data || data.senderIdentity === localIdentityRef.current) return;
         if (!isAuthorizedSender(data.senderIdentity)) return;
         if (Array.isArray(data.queue)) {
-          setQueue(data.queue);
-          queueRef.current = data.queue;
+          const deduped = deduplicateQueue(data.queue);
+          setQueue(deduped);
+          queueRef.current = deduped;
         }
         if (data.currentTrack !== undefined) {
           setCurrentTrack(data.currentTrack);
@@ -1175,8 +1490,7 @@ export default function ListenTogetherPlayer({
           if (data.currentTrack) recordRecentTrack(data.currentTrack);
         }
         if (typeof data.playing === "boolean") {
-          setPlaying(data.playing);
-          playingRef.current = data.playing;
+          wantPlayRef.current = data.playing;
         }
         if (typeof data.currentTime === "number") {
           applySeekInternal(data.currentTime);
@@ -1244,7 +1558,7 @@ export default function ListenTogetherPlayer({
           width: "100%",
           height: "100%",
           playerVars: {
-            autoplay: playingRef.current ? 1 : 0,
+            autoplay: wantPlayRef.current ? 1 : 0,
             playsinline: 1,
             rel: 0,
             modestbranding: 1,
@@ -1255,16 +1569,21 @@ export default function ListenTogetherPlayer({
               ev.target.setVolume(Math.round(eff * 100));
               if (musicMutedRef.current) ev.target.mute();
               else ev.target.unMute();
+              const d = ev.target.getDuration?.() ?? 0;
+              if (Number.isFinite(d) && d > 0) {
+                setDuration(d);
+                durationRef.current = d;
+              }
               if (currentTimeRef.current > 0) {
                 ev.target.seekTo(currentTimeRef.current, true);
               }
-              if (playingRef.current) {
+              if (wantPlayRef.current) {
                 ev.target.playVideo();
                 window.setTimeout(() => {
                   try {
                     const st = ev.target.getPlayerState?.();
                     if (
-                      playingRef.current &&
+                      wantPlayRef.current &&
                       st !== YT.PlayerState.PLAYING &&
                       st !== YT.PlayerState.BUFFERING
                     ) {
@@ -1283,14 +1602,17 @@ export default function ListenTogetherPlayer({
               }
               if (ev.data === YT.PlayerState.PLAYING) {
                 setAutoplayBlocked(false);
-              }
-              if (isRemoteActionRef.current) return;
-              if (ev.data === YT.PlayerState.PLAYING) {
                 setPlaying(true);
                 playingRef.current = true;
                 const d = ev.target.getDuration?.() ?? 0;
-                if (d > 0) setDuration(d);
+                if (Number.isFinite(d) && d > 0) {
+                  setDuration(d);
+                  durationRef.current = d;
+                }
               } else if (ev.data === YT.PlayerState.PAUSED) {
+                setPlaying(false);
+                playingRef.current = false;
+              } else if (ev.data === YT.PlayerState.BUFFERING) {
                 setPlaying(false);
                 playingRef.current = false;
               }
@@ -1320,16 +1642,16 @@ export default function ListenTogetherPlayer({
     };
   }, [activeYoutubeId]);
 
-  // Progress poll for YouTube scrubber
+  // Progress poll for YouTube scrubber (single source of truth when activeYoutubeId is set)
   useEffect(() => {
     if (!activeYoutubeId) return;
     const id = window.setInterval(() => {
       const p = ytPlayerRef.current;
-      if (!p) return;
+      if (!p || currentTrackRef.current?.kind !== "youtube") return;
       try {
         const t = p.getCurrentTime?.() ?? 0;
         const d = p.getDuration?.() ?? 0;
-        if (Number.isFinite(t)) {
+        if (Number.isFinite(t) && t >= 0) {
           setCurrentTime(t);
           currentTimeRef.current = t;
         }
@@ -1447,7 +1769,7 @@ export default function ListenTogetherPlayer({
       addedByIdentity: localIdentity,
     };
 
-    const nextQueue = [...queueRef.current, item];
+    const nextQueue = deduplicateQueue([...queueRef.current, item]);
     setQueue(nextQueue);
     queueRef.current = nextQueue;
     setUrlInput("");
@@ -1464,22 +1786,63 @@ export default function ListenTogetherPlayer({
     (item: MusicQueueItem, playNow = true) => {
       if (!canControl) return;
       if (item.kind === "local") {
-        setLocalError(
-          "Local files must be re-selected from your device to stream."
-        );
+        const cached = localFilesMapRef.current.get(getTrackStableKey(item));
+        if (!cached) {
+          setLocalNotice("Re-select this local file to play it again");
+          setCurrentTrack(item);
+          currentTrackRef.current = item;
+          setCurrentTime(0);
+          currentTimeRef.current = 0;
+          setDuration(0);
+          durationRef.current = 0;
+          setPlaying(false);
+          playingRef.current = false;
+          wantPlayRef.current = false;
+          setLocalAudioUrl(null);
+          if (playNow) {
+            setMobileView("now-playing");
+            setDesktopStageView("now-playing");
+          }
+          return;
+        }
+        if (playNow || !currentTrack) {
+          playTrackItem(item, 0, true, true);
+          const audioEl = directAudioRef.current;
+          if (audioEl) {
+            audioEl.src = cached.objectUrl;
+            audioEl.volume = musicMutedRef.current ? 0 : musicVolumeRef.current;
+            audioEl.muted = musicMutedRef.current;
+            void audioEl
+              .play()
+              .then(() => {
+                void captureAndPublishLocalAudio(audioEl);
+              })
+              .catch(() => {
+                setPlaying(false);
+                playingRef.current = false;
+              });
+          }
+        }
         return;
       }
-      const fresh: MusicQueueItem = {
+
+      const key = getTrackStableKey(item);
+      const existing = queue.find((q) => getTrackStableKey(q) === key);
+      const targetItem: MusicQueueItem = existing ?? {
         ...item,
         id: generateTrackId(),
         addedBy: username || "Guest",
         addedByIdentity: localIdentity,
       };
-      const nextQueue = [...queue, fresh];
+      const nextQueue = deduplicateQueue(
+        existing ? queue : [...queue, targetItem]
+      );
       setQueue(nextQueue);
+      queueRef.current = nextQueue;
+
       if (playNow || !currentTrack) {
-        playTrackItem(fresh, 0, true, true);
-        sendQueueSnapshot(nextQueue, fresh, true, 0);
+        playTrackItem(targetItem, 0, true, true);
+        sendQueueSnapshot(nextQueue, targetItem, true, 0);
       } else {
         sendQueueSnapshot(nextQueue);
       }
@@ -1492,17 +1855,15 @@ export default function ListenTogetherPlayer({
       currentTrack,
       playTrackItem,
       sendQueueSnapshot,
+      captureAndPublishLocalAudio,
     ]
   );
 
   const handleLocalAudioFile = async (file: File) => {
     if (!canControl) return;
     setLocalError(null);
+    setLocalNotice(null);
     await stopLocalAudioBroadcast();
-
-    const url = URL.createObjectURL(file);
-    localObjectUrlRef.current = url;
-    setLocalAudioUrl(url);
 
     const item: MusicQueueItem = {
       id: generateTrackId(),
@@ -1513,93 +1874,67 @@ export default function ListenTogetherPlayer({
       addedByIdentity: localIdentity,
     };
 
-    const nextQueue = [...queueRef.current, item];
+    const key = getTrackStableKey(item);
+    const prevCached = localFilesMapRef.current.get(key);
+    if (prevCached) {
+      try {
+        URL.revokeObjectURL(prevCached.objectUrl);
+      } catch {
+        // Ignore
+      }
+    }
+    const url = URL.createObjectURL(file);
+    localFilesMapRef.current.set(key, { file, objectUrl: url });
+    setLocalAudioUrl(url);
+
+    const nextQueue = deduplicateQueue([...queueRef.current, item]);
     setQueue(nextQueue);
     queueRef.current = nextQueue;
     playTrackItem(item, 0, true, true);
     sendQueueSnapshot(nextQueue, item, true, 0);
 
-    window.setTimeout(async () => {
-      const audioEl = directAudioRef.current;
-      if (!audioEl) return;
-      audioEl.src = url;
-      audioEl.volume = musicMutedRef.current ? 0 : musicVolumeRef.current;
-      audioEl.muted = musicMutedRef.current;
-      safePlay(audioEl);
-
-      if (!room || room.state !== ConnectionState.Connected) return;
-
-      const captureFn =
-        audioEl.captureStream?.bind(audioEl) ??
-        audioEl.mozCaptureStream?.bind(audioEl);
-      if (!captureFn) {
-        setLocalError(
-          "Your browser doesn't support streaming local audio files. Use Paste Link or Local File video mode instead."
-        );
-        return;
-      }
-
-      try {
-        const stream = captureFn();
-        const rawTrack = stream.getAudioTracks()[0];
-        if (!rawTrack) {
-          setLocalError("Could not capture audio track from this file.");
-          return;
-        }
-        try {
-          await rawTrack.applyConstraints({
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-            voiceIsolation: false,
-            channelCount: 2,
-            sampleRate: 48000,
-          } as MediaTrackConstraints);
-        } catch {
-          try {
-            await rawTrack.applyConstraints({
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            });
-          } catch {
-            // Proceed with browser default constraints
-          }
-        }
-        localAudioTrackRef.current = rawTrack;
-
-        const pub = await room.localParticipant.publishTrack(rawTrack, {
-          name: MUSIC_AUDIO_TRACK_NAME,
-          source: Track.Source.Unknown,
-          stream: MUSIC_AUDIO_STREAM_NAME,
-          audioPreset: {
-            ...AudioPresets.musicHighQualityStereo,
-            maxBitrate: audioBitrate,
-          },
-          forceStereo: true,
-          dtx: false,
-          red: redEnabled,
-        });
-        publishedMusicPubRef.current = pub;
-        setIsPublishingLocalAudio(true);
-      } catch (err) {
-        setLocalError(
-          err instanceof Error
-            ? `Audio stream failed: ${err.message}`
-            : "Could not publish local audio to room."
-        );
-      }
-    }, 60);
+    // Always play local audio element immediately inside user gesture before attempting WebRTC capture
+    const audioEl = directAudioRef.current;
+    if (!audioEl) return;
+    audioEl.src = url;
+    audioEl.volume = musicMutedRef.current ? 0 : musicVolumeRef.current;
+    audioEl.muted = musicMutedRef.current;
+    try {
+      audioEl.load();
+      await audioEl.play();
+    } catch {
+      setPlaying(false);
+      playingRef.current = false;
+    }
+    void captureAndPublishLocalAudio(audioEl);
   };
 
   const handleRemoveQueueItem = useCallback(
     (id: string) => {
       if (!canControl) return;
+      const target = queue.find((item) => item.id === id);
       const nextQueue = queue.filter((item) => item.id !== id);
       setQueue(nextQueue);
+      queueRef.current = nextQueue;
+      if (target && target.kind === "local") {
+        const key = getTrackStableKey(target);
+        const stillCurrent =
+          currentTrack !== null && getTrackStableKey(currentTrack) === key;
+        if (!stillCurrent) {
+          const cached = localFilesMapRef.current.get(key);
+          if (cached) {
+            try {
+              URL.revokeObjectURL(cached.objectUrl);
+            } catch {
+              // Ignore
+            }
+            localFilesMapRef.current.delete(key);
+          }
+        }
+      }
       sendQueueSnapshot(nextQueue);
     },
-    [canControl, queue, sendQueueSnapshot]
+    [canControl, queue, currentTrack, sendQueueSnapshot]
   );
 
   const handleClearQueue = useCallback(() => {
@@ -1926,7 +2261,7 @@ export default function ListenTogetherPlayer({
     </div>
   );
 
-  // Subtle inline notice when browser blocks YouTube autoplay
+  // Subtle inline notice when browser blocks YouTube autoplay or local file notice
   const renderAutoplayNotice = () =>
     autoplayBlocked && activeYoutubeId ? (
       <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-400/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-100">
@@ -1944,6 +2279,20 @@ export default function ListenTogetherPlayer({
         >
           Open Source
         </button>
+      </div>
+    ) : localNotice ? (
+      <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-[11px] text-zinc-200">
+        <span className="truncate">{localNotice}</span>
+        {currentTrack?.kind === "local" &&
+          localNotice.toLowerCase().includes("re-select") && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="shrink-0 rounded-full bg-rose-500 px-2.5 py-0.5 text-[10px] font-semibold text-white"
+            >
+              Pick File
+            </button>
+          )}
       </div>
     ) : null;
 
@@ -2026,29 +2375,12 @@ export default function ListenTogetherPlayer({
                 <span className="truncate">{trackMetaSubtitle}</span>
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setLibraryTab("queue");
-                  openBrowseView("library");
-                  setDesktopRightTab("queue");
-                }}
-                aria-label="Queue"
-                className="relative flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/[0.04] text-zinc-200 transition hover:bg-white/[0.1]"
-              >
-                <ListMusic className="h-4 w-4" />
-                {upcomingCount > 0 && (
-                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
-                    {upcomingCount}
-                  </span>
-                )}
-              </button>
+            <div className="flex shrink-0 flex-nowrap items-center gap-1.5 pt-0.5">
               <button
                 type="button"
                 onClick={() => toggleLikeTrack(currentTrack)}
                 aria-label={isCurrentLiked ? "Unlike track" : "Like track"}
-                className={`flex h-9 w-9 items-center justify-center rounded-full border transition active:scale-95 ${
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition active:scale-95 ${
                   isCurrentLiked
                     ? "border-rose-400/50 bg-rose-500/20 text-rose-400"
                     : "border-white/12 bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1]"
@@ -2057,6 +2389,23 @@ export default function ListenTogetherPlayer({
                 <Heart
                   className={`h-4 w-4 ${isCurrentLiked ? "fill-current" : ""}`}
                 />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLibraryTab("queue");
+                  openBrowseView("library");
+                  setDesktopRightTab("queue");
+                }}
+                aria-label="Queue"
+                className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/12 bg-white/[0.04] text-zinc-200 transition hover:bg-white/[0.1]"
+              >
+                <ListMusic className="h-4 w-4" />
+                {upcomingCount > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                    {upcomingCount}
+                  </span>
+                )}
               </button>
             </div>
           </div>
@@ -2171,12 +2520,12 @@ export default function ListenTogetherPlayer({
                 <span className="truncate">{trackMetaSubtitle}</span>
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => toggleLikeTrack(currentTrack)}
                 aria-label={isCurrentLiked ? "Unlike" : "Like"}
-                className={`flex h-9 w-9 items-center justify-center rounded-full border backdrop-blur-md transition ${
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border backdrop-blur-md transition ${
                   isCurrentLiked
                     ? "border-rose-400/50 bg-rose-500/25 text-rose-300"
                     : "border-white/20 bg-black/35 text-white"
@@ -2194,9 +2543,14 @@ export default function ListenTogetherPlayer({
                   setDesktopRightTab("queue");
                 }}
                 aria-label="Queue"
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-md"
+                className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-md"
               >
                 <ListMusic className="h-4 w-4" />
+                {upcomingCount > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                    {upcomingCount}
+                  </span>
+                )}
               </button>
             </div>
           </div>
@@ -2514,26 +2868,43 @@ export default function ListenTogetherPlayer({
       {/* Dedicated single remote audio element for "huss-music-audio" */}
       <audio ref={remoteAudioRef} playsInline autoPlay className="hidden" />
 
-      {/* Direct / Local audio element */}
+      {/* Direct / Local audio element — strictly ignored when a YouTube track is active */}
       <audio
         ref={directAudioRef}
         src={safeDirectSrc}
         playsInline
         onTimeUpdate={(e) => {
+          if (currentTrackRef.current?.kind === "youtube") return;
           const el = e.currentTarget;
-          setCurrentTime(el.currentTime || 0);
-          currentTimeRef.current = el.currentTime || 0;
+          if (Number.isFinite(el.currentTime)) {
+            setCurrentTime(el.currentTime);
+            currentTimeRef.current = el.currentTime;
+          }
+        }}
+        onDurationChange={(e) => {
+          if (currentTrackRef.current?.kind === "youtube") return;
+          const el = e.currentTarget;
           if (Number.isFinite(el.duration) && el.duration > 0) {
             setDuration(el.duration);
             durationRef.current = el.duration;
           }
         }}
-        onEnded={handleTrackEnded}
-        onPlay={() => {
+        onEnded={() => {
+          if (currentTrackRef.current?.kind === "youtube") return;
+          handleTrackEnded();
+        }}
+        onPlaying={() => {
+          if (currentTrackRef.current?.kind === "youtube") return;
           setPlaying(true);
           playingRef.current = true;
         }}
         onPause={() => {
+          if (currentTrackRef.current?.kind === "youtube") return;
+          setPlaying(false);
+          playingRef.current = false;
+        }}
+        onWaiting={() => {
+          if (currentTrackRef.current?.kind === "youtube") return;
           setPlaying(false);
           playingRef.current = false;
         }}
